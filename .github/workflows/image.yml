@@ -2,7 +2,7 @@ name: Publicar imagen del backend
 
 on:
   push:
-    branches: [main]
+    branches: [main, prod]
   workflow_dispatch:
 
 permissions:
@@ -11,8 +11,10 @@ permissions:
 
 jobs:
   publish:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/prod'
     runs-on: ubuntu-24.04
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -21,10 +23,11 @@ jobs:
       - name: Ejecutar pruebas con Python 3.12
         run: |
           docker run --rm --mount "type=bind,source=$PWD,target=/src,readonly" \
-            --workdir /src --env PYTHONDONTWRITEBYTECODE=1 python:3.12-slim-bookworm \
-            sh -ec 'pip install -r requirements-dev.txt && python -m pytest -q -p no:cacheprovider'
+            --workdir /test --env PYTHONDONTWRITEBYTECODE=1 python:3.12-slim-bookworm \
+            sh -ec 'cp -R /src/app /src/tests /src/requirements*.txt . && pip install -r requirements-dev.txt && python -m pytest -q -p no:cacheprovider'
 
       - name: Publicar en GHCR
+        id: publish
         env:
           GHCR_TOKEN: ${{ github.token }}
         run: |
@@ -36,4 +39,17 @@ jobs:
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           docker push "$image"
           digest=$(docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' | jq -er '.digest')
+          printf 'image=%s@%s\n' "${image%:*}" "$digest" >> "$GITHUB_OUTPUT"
           printf 'Digest del backend: `%s`\n' "$digest" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    if: github.ref == 'refs/heads/prod'
+    needs: publish
+    permissions:
+      contents: read
+      packages: read
+    uses: alvaradokevin053-stack/isamisa_fe/.github/workflows/deploy.yml@prod
+    with:
+      image: ${{ needs.publish.outputs.image }}
+    secrets:
+      SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
