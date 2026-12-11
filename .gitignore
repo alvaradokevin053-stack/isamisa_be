@@ -5,6 +5,7 @@ __pycache__/
 .env
 .env.*
 !.env.example
+!.env.prod.example
 *.db
 *.db-*
 /audit_uploads/

@@ -1,0 +1,102 @@
+# Push a `prod`: CI → imagen en GHCR → servidor (MySQL + API).
+# Volver atrás: Actions → Deploy production → Run workflow con el SHA de una versión anterior.
+
+name: Deploy production
+
+on:
+  push:
+    branches: [prod]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: SHA de una imagen ya publicada (vacío = construir este commit)
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production-isamisa-api
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    if: ${{ !inputs.tag }}
+    uses: ./.github/workflows/ci.yml
+
+  image:
+    name: Publicar imagen
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ env.IMAGE }}:${{ github.sha }},${{ env.IMAGE }}:prod
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Desplegar
+    needs: [ci, image]
+    if: ${{ always() && (needs.image.result == 'success' || (inputs.tag && needs.ci.result == 'skipped')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    permissions:
+      contents: read
+      packages: read
+    env:
+      DIR: ${{ vars.DEPLOY_PATH || 'isamisa/isamisa_be' }}
+      TAG: ${{ inputs.tag || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configurar SSH
+        env:
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          HOST: ${{ secrets.SSH_HOST }}
+          USER: ${{ secrets.SSH_USER }}
+          PORT: ${{ secrets.SSH_PORT || 22 }}
+        run: |
+          install -m 700 -d ~/.ssh
+          install -m 600 /dev/null ~/.ssh/deploy && echo "$KEY" > ~/.ssh/deploy
+          cat > ~/.ssh/config <<EOF
+          Host server
+            HostName $HOST
+            Port $PORT
+            User $USER
+            IdentityFile ~/.ssh/deploy
+            StrictHostKeyChecking accept-new
+          EOF
+
+      - name: Compose y scripts al día
+        run: |
+          ssh server "mkdir -p $DIR/scripts"
+          scp docker-compose.yml .env.prod.example "server:$DIR/"
+          scp scripts/deploy.sh scripts/backup.sh "server:$DIR/scripts/"
+          ssh server "chmod +x $DIR/scripts/*.sh"
+
+      - name: Levantar la API
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+        run: |
+          echo "$GHCR_TOKEN" | ssh server "docker login ghcr.io -u '$GHCR_USER' --password-stdin"
+          ssh server "bash $DIR/scripts/deploy.sh $TAG" || failed=1
+          ssh server "docker logout ghcr.io"
+          exit ${failed:-0}
