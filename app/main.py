@@ -6,7 +6,7 @@ from sqlalchemy import select, func, delete, case, and_, or_
 from sqlalchemy.exc import IntegrityError
 from io import BytesIO
 from collections import defaultdict
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from datetime import date, datetime, time, timedelta, timezone
 import math
 import json
@@ -72,7 +72,12 @@ if engine.dialect.name == "sqlite":
                     conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
         conn.exec_driver_sql("UPDATE audits SET status = 'CERRADO' WHERE status = 'CERRADA'")
 
-app = FastAPI(title=settings.app_name, version="2.3.3.3", description="API de G.I. ISAMISA")
+app = FastAPI(
+    title=settings.app_name,
+    version="2.3.3.3",
+    description="API de G.I. ISAMISA",
+    openapi_url=None if settings.production else "/openapi.json",
+)
 
 SESSION_COOKIE = "isamisa_session"
 SESSION_HOURS = 8
@@ -95,17 +100,27 @@ def public_user(user: models.User) -> dict:
 def initialize_admin():
     with SessionLocal() as db:
         if db.scalar(select(models.User.id).limit(1)) is None:
+            password = (
+                settings.initial_admin_password.get_secret_value()
+                if settings.initial_admin_password is not None else ""
+            )
+            if settings.production and (len(password.strip()) < 16 or len(password) > 128):
+                raise RuntimeError("Configura INITIAL_ADMIN_PASSWORD con 16 a 128 caracteres para iniciar una base nueva.")
             db.add(models.User(
                 username="ADMIN",
                 display_name="KEVIN ALVARADO",
                 job_title="DESARROLLADOR",
                 role="ADMIN",
-                password_hash=hash_password(INITIAL_ADMIN_PASSWORD),
+                password_hash=hash_password(password or INITIAL_ADMIN_PASSWORD),
                 permissions_json=json.dumps(list(MODULES)),
                 active=True,
                 must_change_password=True,
             ))
             db.commit()
+        elif settings.production:
+            admin = db.scalar(select(models.User).where(models.User.username == "ADMIN"))
+            if admin and admin.active and verify_password(INITIAL_ADMIN_PASSWORD, admin.password_hash):
+                raise RuntimeError("Cambia la contraseña predeterminada de ADMIN antes de iniciar en producción.")
 
 
 initialize_admin()
@@ -197,7 +212,7 @@ async def authenticate_api_request(request: Request, call_next):
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.allowed_origins,
-    allow_origin_regex=r"^http://(?:localhost|127\.0\.0\.1|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})(?::\d+)?$",
+    allow_origin_regex=None if settings.production else r"^http://(?:localhost|127\.0\.0\.1|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})(?::\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -400,7 +415,7 @@ def health():
             "database": engine.dialect.name,
         }
     except Exception as ex:
-        raise HTTPException(503, f"La base de datos no está disponible: {ex}")
+        raise HTTPException(503, "La base de datos no está disponible.") from ex
 
 @app.get("/api/dashboard")
 def dashboard(db: Session = Depends(get_db)):
@@ -1531,7 +1546,7 @@ def upload_evidence(warehouse_id:int|None=None, finding_id:int|None=None, audit_
         warehouse_id = audit.warehouse_id
     if warehouse_id is None or not db.get(models.Warehouse,warehouse_id): raise HTTPException(404,"Almacén no encontrado")
     if finding_id and not db.get(models.AuditFinding,finding_id): raise HTTPException(404,"Hallazgo no encontrado")
-    safe=Path(file.filename or "evidence").name
+    safe=PureWindowsPath(file.filename or "evidence").name
     if not safe.lower().endswith(('.jpg','.jpeg','.png','.webp','.pdf','.doc','.docx','.xlsx')):
         raise HTTPException(400,'Formato de evidencia no permitido')
     contents=file.file.read(10 * 1024 * 1024 + 1)
@@ -1541,7 +1556,7 @@ def upload_evidence(warehouse_id:int|None=None, finding_id:int|None=None, audit_
     with dest.open("wb") as out: out.write(contents)
     r=models.AuditEvidence(warehouse_id=warehouse_id,finding_id=finding_id,
         audit_id=audit.id if audit else None,audit_line_id=line.id if line else None,
-        filename=safe,stored_path=str(dest),note=note)
+        filename=safe,stored_path=dest.name,note=note)
     db.add(r)
     if audit:
         db.add(models.AuditLog(audit_id=audit.id,audit_line_id=line.id if line else None,
@@ -1559,5 +1574,13 @@ def upload_evidence(warehouse_id:int|None=None, finding_id:int|None=None, audit_
 def download_evidence(eid:int,db:Session=Depends(get_db)):
     from fastapi.responses import FileResponse
     r=db.get(models.AuditEvidence,eid)
-    if not r or not Path(r.stored_path).exists(): raise HTTPException(404,"Archivo no encontrado")
-    return FileResponse(r.stored_path,filename=r.filename)
+    if not r:
+        raise HTTPException(404, "Archivo no encontrado")
+    # Older deployments recorded absolute Windows or Linux paths.
+    stored_name = PureWindowsPath(r.stored_path).name
+    if stored_name in ("", ".", ".."):
+        raise HTTPException(404, "Archivo no encontrado")
+    path = AUDIT_UPLOADS / stored_name
+    if not path.is_file():
+        raise HTTPException(404, "Archivo no encontrado")
+    return FileResponse(path, filename=r.filename)

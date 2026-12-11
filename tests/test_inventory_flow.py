@@ -7,11 +7,13 @@ import tempfile
 import pytest
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
+from pydantic import SecretStr
 
 _db_temp = tempfile.TemporaryDirectory(prefix="gi_isamisa_test_")
 os.environ["DATABASE_URL"] = f"sqlite:///{_db_temp.name}/test.db"
 
 from app.main import app, initialize_admin  # noqa: E402
+from app import main as api_module  # noqa: E402
 from app.database import Base, engine, SessionLocal  # noqa: E402
 from app import models  # noqa: E402
 from app.security import MODULES, hash_password, verify_password  # noqa: E402
@@ -45,6 +47,52 @@ def client():
         })
         assert response.status_code == 200, response.text
         yield test_client
+
+
+def test_production_admin_requires_a_configured_password(monkeypatch):
+    monkeypatch.setattr(api_module.settings, "production", True)
+    monkeypatch.setattr(api_module.settings, "initial_admin_password", None)
+    with SessionLocal() as db:
+        db.query(models.User).delete()
+        db.commit()
+
+    with pytest.raises(RuntimeError, match="INITIAL_ADMIN_PASSWORD"):
+        initialize_admin()
+
+    password = "TemporaryTestOnlyPassword"
+    monkeypatch.setattr(api_module.settings, "initial_admin_password", SecretStr(password))
+    initialize_admin()
+    with SessionLocal() as db:
+        admin = db.query(models.User).filter_by(username="ADMIN").one()
+        assert admin.must_change_password
+        assert verify_password(password, admin.password_hash)
+        admin.password_hash = hash_password(api_module.INITIAL_ADMIN_PASSWORD)
+        db.commit()
+
+    with pytest.raises(RuntimeError, match="contraseña predeterminada"):
+        initialize_admin()
+
+
+def test_evidence_download_resolves_a_legacy_windows_path(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(api_module, "AUDIT_UPLOADS", tmp_path)
+    warehouse = client.post("/api/warehouses", json={"code": "TEST", "name": "Pruebas"})
+    assert warehouse.status_code == 201, warehouse.text
+    upload = client.post(
+        f"/api/audit-evidence?warehouse_id={warehouse.json()['id']}",
+        files={"file": ("informe.pdf", b"test attachment", "application/pdf")},
+    )
+    assert upload.status_code == 201, upload.text
+
+    evidence_id = upload.json()["id"]
+    with SessionLocal() as db:
+        evidence = db.get(models.AuditEvidence, evidence_id)
+        assert evidence.stored_path == next(tmp_path.iterdir()).name
+        evidence.stored_path = "C:\\old\\audit_uploads\\" + evidence.stored_path
+        db.commit()
+
+    download = client.get(f"/api/audit-evidence/{evidence_id}/file")
+    assert download.status_code == 200, download.text
+    assert download.content == b"test attachment"
 
 
 def excel(headers, rows):
