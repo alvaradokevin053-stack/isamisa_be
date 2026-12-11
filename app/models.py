@@ -1,0 +1,194 @@
+from datetime import datetime, timezone
+from sqlalchemy import String, Integer, Float, Boolean, DateTime, ForeignKey, Text
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+from .database import Base
+
+def utcnow():
+    return datetime.now(timezone.utc)
+
+class Warehouse(Base):
+    __tablename__ = "warehouses"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    code: Mapped[str] = mapped_column(String(30), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(120))
+    active: Mapped[int] = mapped_column(Integer, default=1)
+    subwarehouses: Mapped[list["Subwarehouse"]] = relationship(back_populates="warehouse", cascade="all, delete-orphan")
+
+class Subwarehouse(Base):
+    __tablename__ = "subwarehouses"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    warehouse_id: Mapped[int] = mapped_column(ForeignKey("warehouses.id"))
+    code: Mapped[str] = mapped_column(String(30))
+    name: Mapped[str] = mapped_column(String(120))
+    active: Mapped[int] = mapped_column(Integer, default=1)
+    warehouse: Mapped["Warehouse"] = relationship(back_populates="subwarehouses")
+
+class Product(Base):
+    __tablename__ = "products"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    code: Mapped[str] = mapped_column(String(60), unique=True, index=True)
+    family: Mapped[str] = mapped_column(String(100), default="")
+    description: Mapped[str] = mapped_column(Text)
+    unit: Mapped[str] = mapped_column(String(20), default="UND")
+    unit_cost: Mapped[float] = mapped_column(Float, default=0)
+    active: Mapped[int] = mapped_column(Integer, default=1)
+    brand: Mapped[str] = mapped_column(String(100), default="")
+    model: Mapped[str] = mapped_column(String(100), default="")
+    serial: Mapped[str] = mapped_column(String(100), default="")
+    category: Mapped[str] = mapped_column(String(100), default="")
+    alternate_code: Mapped[str] = mapped_column(String(100), default="")
+    currency: Mapped[str] = mapped_column(String(10), default="PEN")
+    observations: Mapped[str] = mapped_column(Text, default="")
+
+class Audit(Base):
+    __tablename__ = "audits"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    number: Mapped[str] = mapped_column(String(40), unique=True, index=True)
+    warehouse_id: Mapped[int] = mapped_column(ForeignKey("warehouses.id"))
+    subwarehouse_id: Mapped[int | None] = mapped_column(ForeignKey("subwarehouses.id"), nullable=True)
+    period: Mapped[str] = mapped_column(String(7), index=True)
+    status: Mapped[str] = mapped_column(String(30), default="EN_PROCESO")
+    responsible: Mapped[str] = mapped_column(String(120), default="Pendiente de asignación")
+    audit_type: Mapped[str] = mapped_column(String(20), default="GENERAL")
+    observations: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    snapshot_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    closed_valuation_json: Mapped[str] = mapped_column(Text, default="")
+    lines: Mapped[list["AuditLine"]] = relationship(back_populates="audit", cascade="all, delete-orphan")
+
+class AuditLine(Base):
+    __tablename__ = "audit_lines"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    audit_id: Mapped[int] = mapped_column(ForeignKey("audits.id"))
+    product_id: Mapped[int] = mapped_column(ForeignKey("products.id"))
+    system_qty: Mapped[float] = mapped_column(Float, default=0)
+    snapshot_code: Mapped[str] = mapped_column(String(60), default="")
+    snapshot_description: Mapped[str] = mapped_column(Text, default="")
+    snapshot_family: Mapped[str] = mapped_column(String(100), default="")
+    snapshot_unit: Mapped[str] = mapped_column(String(20), default="UND")
+    snapshot_unit_cost: Mapped[float | None] = mapped_column(Float, nullable=True)
+    snapshot_currency: Mapped[str] = mapped_column(String(10), default="PEN")
+    physical_qty: Mapped[float | None] = mapped_column(Float, nullable=True)
+    count_confirmed: Mapped[bool] = mapped_column(Boolean, default=False)
+    location_code: Mapped[str] = mapped_column(String(80), default="")
+    lot: Mapped[str] = mapped_column(String(80), default="")
+    aisle: Mapped[str] = mapped_column(String(80), default="")
+    shelf: Mapped[str] = mapped_column(String(80), default="")
+    reason: Mapped[str] = mapped_column(String(80), default="")
+    condition: Mapped[str] = mapped_column(String(30), default="NORMAL")
+    notes: Mapped[str] = mapped_column(Text, default="")
+    audit: Mapped["Audit"] = relationship(back_populates="lines")
+
+class AuditLog(Base):
+    __tablename__ = "audit_logs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    audit_id: Mapped[int] = mapped_column(ForeignKey("audits.id"), index=True)
+    audit_line_id: Mapped[int | None] = mapped_column(ForeignKey("audit_lines.id"), nullable=True, index=True)
+    actor: Mapped[str] = mapped_column(String(120), default="")
+    action: Mapped[str] = mapped_column(String(60))
+    details: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class StockImport(Base):
+    __tablename__ = "stock_imports"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    warehouse_id: Mapped[int] = mapped_column(ForeignKey("warehouses.id"), index=True)
+    subwarehouse_id: Mapped[int | None] = mapped_column(ForeignKey("subwarehouses.id"), nullable=True, index=True)
+    import_name: Mapped[str] = mapped_column(String(150), default="")
+    imported_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    lines: Mapped[list["StockLine"]] = relationship(back_populates="stock_import", cascade="all, delete-orphan")
+
+class StockLine(Base):
+    __tablename__ = "stock_lines"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    stock_import_id: Mapped[int] = mapped_column(ForeignKey("stock_imports.id"), index=True)
+    code: Mapped[str] = mapped_column(String(60), index=True)
+    family: Mapped[str] = mapped_column(String(100), default="")
+    description: Mapped[str] = mapped_column(Text)
+    unit: Mapped[str] = mapped_column(String(20), default="UND")
+    quantity: Mapped[float] = mapped_column(Float, default=0)
+    currency: Mapped[str] = mapped_column(String(10), default="PEN")
+    unit_cost: Mapped[float] = mapped_column(Float, default=0)
+    location_code: Mapped[str] = mapped_column(String(80), default="")
+    lot: Mapped[str] = mapped_column(String(80), default="")
+    stock_import: Mapped["StockImport"] = relationship(back_populates="lines")
+
+
+class WarehouseEvaluation(Base):
+    __tablename__ = "warehouse_evaluations"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    audit_id: Mapped[int | None] = mapped_column(ForeignKey("audits.id"), nullable=True, index=True)
+    warehouse_id: Mapped[int] = mapped_column(ForeignKey("warehouses.id"), index=True)
+    subwarehouse_id: Mapped[int | None] = mapped_column(ForeignKey("subwarehouses.id"), nullable=True)
+    period: Mapped[str] = mapped_column(String(7), index=True)
+    auditor: Mapped[str] = mapped_column(String(120), default="")
+    scores_json: Mapped[str] = mapped_column(Text, default="[]")
+    observations: Mapped[str] = mapped_column(Text, default="")
+    score_percent: Mapped[float] = mapped_column(Float, default=0)
+    status: Mapped[str] = mapped_column(String(30), default="REGISTRADA")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class AuditFinding(Base):
+    __tablename__ = "audit_findings"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    warehouse_id: Mapped[int] = mapped_column(ForeignKey("warehouses.id"), index=True)
+    audit_id: Mapped[int | None] = mapped_column(ForeignKey("audits.id"), nullable=True)
+    evaluation_id: Mapped[int | None] = mapped_column(ForeignKey("warehouse_evaluations.id"), nullable=True)
+    period: Mapped[str] = mapped_column(String(7), default="")
+    title: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str] = mapped_column(Text, default="")
+    severity: Mapped[str] = mapped_column(String(30), default="MEDIA")
+    status: Mapped[str] = mapped_column(String(30), default="ABIERTO")
+    owner: Mapped[str] = mapped_column(String(120), default="")
+    due_date: Mapped[str] = mapped_column(String(20), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+class AuditActionPlan(Base):
+    __tablename__ = "audit_action_plans"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    finding_id: Mapped[int] = mapped_column(ForeignKey("audit_findings.id"), index=True)
+    action: Mapped[str] = mapped_column(Text)
+    owner: Mapped[str] = mapped_column(String(120), default="")
+    due_date: Mapped[str] = mapped_column(String(20), default="")
+    status: Mapped[str] = mapped_column(String(30), default="PENDIENTE")
+    progress: Mapped[int] = mapped_column(Integer, default=0)
+    notes: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+class AuditEvidence(Base):
+    __tablename__ = "audit_evidence"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    finding_id: Mapped[int | None] = mapped_column(ForeignKey("audit_findings.id"), nullable=True, index=True)
+    audit_id: Mapped[int | None] = mapped_column(ForeignKey("audits.id"), nullable=True, index=True)
+    audit_line_id: Mapped[int | None] = mapped_column(ForeignKey("audit_lines.id"), nullable=True, index=True)
+    warehouse_id: Mapped[int] = mapped_column(ForeignKey("warehouses.id"), index=True)
+    filename: Mapped[str] = mapped_column(String(255))
+    stored_path: Mapped[str] = mapped_column(String(500))
+    note: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    username: Mapped[str] = mapped_column(String(40), unique=True, index=True)
+    display_name: Mapped[str] = mapped_column(String(120))
+    job_title: Mapped[str] = mapped_column(String(80), default="")
+    role: Mapped[str] = mapped_column(String(20), default="USUARIO")
+    password_hash: Mapped[str] = mapped_column(String(255))
+    permissions_json: Mapped[str] = mapped_column(Text, default="[]")
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    must_change_password: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class UserSession(Base):
+    __tablename__ = "user_sessions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

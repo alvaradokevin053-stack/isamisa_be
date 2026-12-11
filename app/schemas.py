@@ -1,0 +1,156 @@
+from pydantic import BaseModel, Field, ConfigDict
+from typing import Optional
+from datetime import datetime
+
+class WarehouseIn(BaseModel):
+    code: str = Field(default="", max_length=30)
+    name: str = Field(min_length=1, max_length=120)
+
+class WarehouseOut(WarehouseIn):
+    id: int
+    active: int
+    model_config = ConfigDict(from_attributes=True)
+
+class SubwarehouseIn(BaseModel):
+    warehouse_id: int
+    code: str = ""
+    name: str
+
+class SubwarehouseOut(SubwarehouseIn):
+    id: int
+    active: int
+    model_config = ConfigDict(from_attributes=True)
+
+class ProductIn(BaseModel):
+    code: str = Field(min_length=1, max_length=60)
+    family: str = ""
+    description: str = Field(min_length=1, max_length=250)
+    unit: str = "UND"
+    unit_cost: float = Field(default=0, allow_inf_nan=False)
+    brand: str = ""
+    model: str = ""
+    serial: str = ""
+    category: str = ""
+    alternate_code: str = ""
+    currency: str = "PEN"
+    observations: str = ""
+
+class ProductOut(ProductIn):
+    id: int
+    active: int
+    model_config = ConfigDict(from_attributes=True)
+
+class AuditIn(BaseModel):
+    number: str = ""
+    warehouse_id: int
+    subwarehouse_id: Optional[int] = None
+    period: str = Field(pattern=r"^\d{4}-\d{2}$")
+    responsible: str = "Pendiente de asignación"
+    audit_type: str = Field(default="GENERAL", pattern=r"^(GENERAL|PARCIAL|SELECTIVA)$")
+    observations: str = ""
+
+class AuditOut(BaseModel):
+    id: int
+    number: str
+    warehouse_id: int
+    subwarehouse_id: Optional[int]
+    period: str
+    status: str
+    responsible: str
+    audit_type: str = "GENERAL"
+    observations: str = ""
+    created_at: datetime
+    snapshot_at: Optional[datetime] = None
+    closed_at: Optional[datetime] = None
+    model_config = ConfigDict(from_attributes=True)
+
+class AuditLineIn(BaseModel):
+    product_id: int
+    system_qty: Optional[float] = Field(default=None, ge=0)
+    physical_qty: Optional[float] = Field(default=None, ge=0)
+    location_code: str = Field(default="", max_length=80)
+    lot: str = Field(default="", max_length=80)
+    aisle: str = Field(default="", max_length=80)
+    shelf: str = Field(default="", max_length=80)
+    reason: str = ""
+    notes: str = ""
+
+class AuditLineOut(AuditLineIn):
+    id: int
+    audit_id: int
+    system_qty: float
+    count_confirmed: bool = False
+    difference: Optional[float] = None
+    snapshot_code: str = ""
+    snapshot_description: str = ""
+    snapshot_family: str = ""
+    snapshot_unit: str = "UND"
+    snapshot_unit_cost: Optional[float] = None
+    snapshot_currency: str = "PEN"
+    condition: str = "NORMAL"
+    eri: Optional[float] = None
+    model_config = ConfigDict(from_attributes=True)
+
+class AuditLineUpdate(BaseModel):
+    physical_qty: float = Field(ge=0)
+    reason: str = ""
+    condition: str = Field(default="NORMAL", pattern=r"^(NORMAL|FALLADO)$")
+    notes: str = ""
+    location_code: Optional[str] = Field(default=None, max_length=80)
+    lot: Optional[str] = Field(default=None, max_length=80)
+    aisle: Optional[str] = Field(default=None, max_length=80)
+    shelf: Optional[str] = Field(default=None, max_length=80)
+    count_confirmed: Optional[bool] = None
+
+class AuditLineReconciliationUpdate(BaseModel):
+    reason: str = Field(default="", max_length=80)
+    condition: str = Field(default="NORMAL", pattern=r"^(NORMAL|FALLADO)$")
+    notes: str = ""
+    physical_qty: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    lot: Optional[str] = Field(default=None, max_length=80)
+
+class AuditCountItem(BaseModel):
+    line_id: int
+    physical_qty: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    reason: str = ""
+    condition: str = Field(default="NORMAL", pattern=r"^(NORMAL|FALLADO)$")
+    notes: str = ""
+    location_code: Optional[str] = Field(default=None, max_length=80)
+    lot: Optional[str] = Field(default=None, max_length=80)
+    aisle: Optional[str] = Field(default=None, max_length=80)
+    shelf: Optional[str] = Field(default=None, max_length=80)
+    count_confirmed: Optional[bool] = None
+
+class AuditCountBatch(BaseModel):
+    lines: list[AuditCountItem] = Field(default_factory=list)
+
+
+class LoginIn(BaseModel):
+    username: str = Field(min_length=1, max_length=40)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class PasswordChangeIn(BaseModel):
+    current_password: str = Field(default="", max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+class UserCreateIn(BaseModel):
+    username: str = Field(min_length=3, max_length=40, pattern=r"^[A-Za-z0-9._-]+$")
+    display_name: str = Field(min_length=1, max_length=120)
+    job_title: str = Field(default="", max_length=80)
+    role: str = Field(default="USUARIO", pattern=r"^(ADMIN|USUARIO)$")
+    password: str = Field(min_length=8, max_length=128)
+    permissions: list[str] = Field(default_factory=list)
+
+
+class UserUpdateIn(BaseModel):
+    display_name: str = Field(min_length=1, max_length=120)
+    job_title: str = Field(default="", max_length=80)
+    role: str = Field(pattern=r"^(ADMIN|USUARIO)$")
+    active: bool
+    permissions: list[str] = Field(default_factory=list)
+
+
+class AdminPasswordResetIn(BaseModel):
+    new_password: str = Field(min_length=8, max_length=128)
