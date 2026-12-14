@@ -2,8 +2,8 @@ from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Request, 
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
-from sqlalchemy import select, func, delete, case, and_, or_
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import select, func, delete, case, and_, or_, inspect
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from io import BytesIO
 from collections import defaultdict
 from pathlib import Path, PureWindowsPath
@@ -19,7 +19,21 @@ from .database import Base, engine, get_db, SessionLocal
 from . import models, schemas
 from .security import MODULES, hash_password, hash_session_token, serialize_permissions, verify_password
 
+
+def ensure_user_deletion_column():
+    try:
+        with engine.begin() as conn:
+            columns = inspect(conn).get_columns("users")
+            if all(column["name"] != "deleted_at" for column in columns):
+                conn.exec_driver_sql("ALTER TABLE users ADD COLUMN deleted_at DATETIME")
+    except DBAPIError:
+        # Another API instance may have added the column during startup.
+        if all(column["name"] != "deleted_at" for column in inspect(engine).get_columns("users")):
+            raise
+
+
 Base.metadata.create_all(bind=engine)
+ensure_user_deletion_column()
 # Compatibility migration for existing local SQLite installations.
 if engine.dialect.name == "sqlite":
     with engine.begin() as conn:
@@ -180,7 +194,7 @@ async def authenticate_api_request(request: Request, call_next):
             models.UserSession.expires_at > datetime.now(timezone.utc),
         ))
         user = db.get(models.User, session.user_id) if session else None
-        if not session or not user or not user.active:
+        if not session or not user or not user.active or user.deleted_at is not None:
             response = JSONResponse(status_code=401, content={"detail": "La sesión no es válida. Inicia sesión nuevamente."})
             response.delete_cookie(SESSION_COOKIE, httponly=True, samesite="lax")
             return response
@@ -233,6 +247,27 @@ def require_admin(request: Request) -> models.User:
     return user
 
 
+def begin_user_write(db: Session):
+    # SQLite ignores FOR UPDATE, so reserve the write transaction before reading.
+    if db.get_bind().dialect.name == "sqlite":
+        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+
+
+def lock_managed_user(db: Session, admin_id: int, user_id: int) -> models.User | None:
+    begin_user_write(db)
+    users = db.scalars(select(models.User).where(
+        models.User.id.in_((admin_id, user_id)),
+    ).order_by(models.User.id).with_for_update())
+    accounts = {user.id: user for user in users}
+    # Keep the acting administrator active throughout the change to another account.
+    admin = accounts.get(admin_id)
+    if not admin or admin.deleted_at is not None or not admin.active or admin.role != "ADMIN":
+        raise HTTPException(403, "Solo un administrador activo puede gestionar usuarios.")
+    if admin.must_change_password:
+        raise HTTPException(403, "Debes cambiar tu contraseña para continuar.")
+    return accounts.get(user_id)
+
+
 def normalized_permissions(permissions: list[str], role: str) -> list[str]:
     invalid = set(permissions) - set(MODULES)
     if invalid:
@@ -244,7 +279,13 @@ def normalized_permissions(permissions: list[str], role: str) -> list[str]:
 def login(payload: schemas.LoginIn, response: Response, db: Session = Depends(get_db)):
     username = payload.username.strip().upper()
     user = db.scalar(select(models.User).where(models.User.username == username))
-    if not user or not user.active or not verify_password(payload.password, user.password_hash):
+    if not user or not user.active or user.deleted_at is not None or not verify_password(payload.password, user.password_hash):
+        raise HTTPException(401, "Usuario o contraseña incorrectos.")
+
+    verified_hash = user.password_hash
+    begin_user_write(db)
+    user = db.get(models.User, user.id, populate_existing=True, with_for_update=True)
+    if not user or not user.active or user.deleted_at is not None or user.password_hash != verified_hash:
         raise HTTPException(401, "Usuario o contraseña incorrectos.")
 
     token = secrets.token_urlsafe(32)
@@ -290,8 +331,9 @@ def change_password(
     db: Session = Depends(get_db),
     authenticated_user: models.User = Depends(require_current_user),
 ):
-    user = db.get(models.User, authenticated_user.id)
-    if not user or not user.active:
+    begin_user_write(db)
+    user = db.get(models.User, authenticated_user.id, with_for_update=True)
+    if not user or not user.active or user.deleted_at is not None:
         raise HTTPException(401, "La sesión ya no es válida.")
     if not user.must_change_password and not verify_password(payload.current_password, user.password_hash):
         raise HTTPException(400, "La contraseña actual no es correcta.")
@@ -310,7 +352,9 @@ def change_password(
 
 @app.get("/api/users")
 def list_users(db: Session = Depends(get_db), _admin: models.User = Depends(require_admin)):
-    users = db.scalars(select(models.User).order_by(models.User.display_name)).all()
+    users = db.scalars(select(models.User).where(
+        models.User.deleted_at.is_(None),
+    ).order_by(models.User.display_name)).all()
     return [public_user(user) for user in users]
 
 
@@ -343,18 +387,12 @@ def update_user(
     db: Session = Depends(get_db),
     admin: models.User = Depends(require_admin),
 ):
-    user = db.get(models.User, user_id)
-    if not user:
+    user = lock_managed_user(db, admin.id, user_id)
+    if not user or user.deleted_at is not None:
         raise HTTPException(404, "Usuario no encontrado.")
     if admin.id == user.id and (payload.role != "ADMIN" or not payload.active):
         raise HTTPException(409, "No puedes desactivar ni quitar el rol de tu propia cuenta.")
     permissions = normalized_permissions(payload.permissions, payload.role)
-    if user.role == "ADMIN" and user.active and (payload.role != "ADMIN" or not payload.active):
-        active_admins = db.scalar(select(func.count()).select_from(models.User).where(
-            models.User.role == "ADMIN", models.User.active.is_(True)
-        )) or 0
-        if active_admins <= 1:
-            raise HTTPException(409, "Debe quedar al menos un administrador activo.")
     user.display_name = payload.display_name.strip()
     user.job_title = payload.job_title.strip()
     user.role = payload.role
@@ -367,6 +405,24 @@ def update_user(
     return public_user(user)
 
 
+@app.delete("/api/users/{user_id}", status_code=204)
+def delete_user(
+    user_id: int,
+    db: Session = Depends(get_db),
+    admin: models.User = Depends(require_admin),
+):
+    if admin.id == user_id:
+        raise HTTPException(409, "No puedes eliminar tu propia cuenta.")
+    user = lock_managed_user(db, admin.id, user_id)
+    if not user:
+        raise HTTPException(404, "Usuario no encontrado.")
+    if user.deleted_at is None:
+        user.deleted_at = datetime.now(timezone.utc)
+        user.active = False
+        db.execute(delete(models.UserSession).where(models.UserSession.user_id == user.id))
+        db.commit()
+
+
 @app.post("/api/users/{user_id}/reset-password")
 def reset_user_password(
     user_id: int,
@@ -374,8 +430,8 @@ def reset_user_password(
     db: Session = Depends(get_db),
     admin: models.User = Depends(require_admin),
 ):
-    user = db.get(models.User, user_id)
-    if not user:
+    user = lock_managed_user(db, admin.id, user_id)
+    if not user or user.deleted_at is not None:
         raise HTTPException(404, "Usuario no encontrado.")
     if admin.id == user.id:
         raise HTTPException(409, "Usa la opción «Mi cuenta» para cambiar tu propia contraseña.")

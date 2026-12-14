@@ -1,4 +1,5 @@
 """Pruebas de regresión de stock y auditorías con una base temporal aislada."""
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 import json
 import os
@@ -8,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
 from pydantic import SecretStr
+from sqlalchemy import create_engine
 
 _db_temp = tempfile.TemporaryDirectory(prefix="gi_isamisa_test_")
 os.environ["DATABASE_URL"] = f"sqlite:///{_db_temp.name}/test.db"
@@ -157,6 +159,98 @@ def test_module_permissions_and_forced_password_change(client):
             "code": "DENEGADO",
             "description": "No permitido",
         }).status_code == 403
+
+
+def test_user_deletion_migrates_existing_accounts(monkeypatch, tmp_path):
+    legacy_engine = create_engine(f"sqlite:///{tmp_path / 'legacy.db'}")
+    try:
+        with legacy_engine.begin() as conn:
+            conn.exec_driver_sql("CREATE TABLE users (id INTEGER PRIMARY KEY, active BOOLEAN NOT NULL)")
+            conn.exec_driver_sql("INSERT INTO users (id, active) VALUES (1, 1), (2, 0)")
+        monkeypatch.setattr(api_module, "engine", legacy_engine)
+        api_module.ensure_user_deletion_column()
+        api_module.ensure_user_deletion_column()
+        with legacy_engine.connect() as conn:
+            rows = conn.exec_driver_sql("SELECT id, active, deleted_at FROM users ORDER BY id").all()
+        assert rows == [(1, 1, None), (2, 0, None)]
+    finally:
+        legacy_engine.dispose()
+
+
+def test_user_deletion_revokes_access_and_preserves_account(client):
+    user = {
+        "username": "operador",
+        "display_name": "Operador",
+        "password": "Temporal2026",
+        "role": "USUARIO",
+    }
+    created = client.post("/api/users", json=user)
+    assert created.status_code == 201, created.text
+    user_id = created.json()["id"]
+    url = f"/api/users/{user_id}"
+    admin_id = client.get("/api/auth/me").json()["id"]
+    assert client.delete(f"/api/users/{admin_id}").status_code == 409
+    assert client.delete("/api/users/99999").status_code == 404
+
+    # Disabling an account keeps it in the list and allows an administrator to reactivate it.
+    update = {"display_name": user["display_name"], "role": user["role"], "active": False}
+    assert client.put(url, json=update).status_code == 200
+    assert any(account["id"] == user_id for account in client.get("/api/users").json())
+    update["active"] = True
+    assert client.put(url, json=update).status_code == 200
+
+    with TestClient(app) as operator:
+        credentials = {"username": user["username"], "password": user["password"]}
+        assert operator.post("/api/auth/login", json=credentials).status_code == 200
+        assert operator.post("/api/auth/password", json={"new_password": "Personal2026"}).status_code == 200
+        credentials["password"] = "Personal2026"
+        assert operator.delete(f"/api/users/{admin_id}").status_code == 403
+
+        response = client.delete(url)
+        assert response.status_code == 204, response.text
+        assert not response.content
+        assert operator.get("/api/auth/me").status_code == 401
+        assert operator.post("/api/auth/login", json=credentials).status_code == 401
+
+    assert client.delete(url).status_code == 204
+    assert all(account["id"] != user_id for account in client.get("/api/users").json())
+    assert client.put(url, json=update).status_code == 404
+    assert client.post(f"{url}/reset-password", json={"new_password": "Temporal2026"}).status_code == 404
+    assert client.post("/api/users", json=user).status_code == 409
+    with SessionLocal() as db:
+        deleted = db.get(models.User, user_id)
+        assert deleted.username == "OPERADOR"
+        assert deleted.deleted_at is not None
+        assert not deleted.active
+        assert db.query(models.UserSession).filter_by(user_id=user_id).count() == 0
+
+
+def test_administrators_cannot_delete_each_other_concurrently(client):
+    with SessionLocal() as db:
+        second = models.User(
+            username="SECONDADMIN",
+            display_name="Second Admin",
+            role="ADMIN",
+            password_hash=hash_password("SecondAdmin2026"),
+            must_change_password=False,
+        )
+        db.add(second)
+        db.commit()
+        second_id = second.id
+
+    first_id = client.get("/api/auth/me").json()["id"]
+    with TestClient(app) as second_client, ThreadPoolExecutor(max_workers=2) as pool:
+        login = second_client.post("/api/auth/login", json={
+            "username": "SECONDADMIN", "password": "SecondAdmin2026",
+        })
+        assert login.status_code == 200, login.text
+        first_request = pool.submit(client.delete, f"/api/users/{second_id}")
+        second_request = pool.submit(second_client.delete, f"/api/users/{first_id}")
+        statuses = sorted([first_request.result().status_code, second_request.result().status_code])
+        assert statuses in ([204, 401], [204, 403])
+
+    with SessionLocal() as db:
+        assert db.query(models.User).filter_by(role="ADMIN", active=True, deleted_at=None).count() == 1
 
 
 def test_initial_admin_is_created_with_a_hashed_temporary_password(client):
