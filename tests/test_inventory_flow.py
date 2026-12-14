@@ -97,6 +97,79 @@ def test_evidence_download_resolves_a_legacy_windows_path(client, monkeypatch, t
     assert download.content == b"test attachment"
 
 
+def test_count_evidence_requires_and_preserves_observation(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(api_module, "AUDIT_UPLOADS", tmp_path)
+    warehouse = client.post('/api/warehouses', json={'name': 'Central'}).json()
+    audit = client.post('/api/audits', json={
+        'warehouse_id': warehouse['id'], 'period': '2026-12', 'audit_type': 'SELECTIVA',
+    }).json()
+    line = client.post(f"/api/audits/{audit['id']}/products", json={'code': 'SKU-FOTO', 'description': 'Producto'}).json()
+    params = {'audit_id': audit['id'], 'audit_line_id': line['id']}
+    payload = {'file': ('conteo.jpg', b'bytes de prueba', 'image/jpeg')}
+    rejected = client.post('/api/audit-evidence', params=params, files=payload, data={'observation': '  '})
+    assert rejected.status_code == 422
+    assert not list(tmp_path.iterdir())
+    response = client.post('/api/audit-evidence', params=params, files=payload,
+                           data={'observation': '  Se observó una caja abierta.  '})
+    assert response.status_code == 201, response.text
+    item = client.get('/api/audit-evidence').json()[0]
+    assert item['audit_line_id'] == line['id']
+    assert item['note'] == 'Se observó una caja abierta.'
+    assert client.get(item['download_url']).content == b'bytes de prueba'
+
+
+def test_catalog_photos_and_evidence_are_stored_and_managed_independently(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(api_module, 'AUDIT_UPLOADS', tmp_path)
+    warehouse = client.post('/api/warehouses', json={'name': 'Central'}).json()
+    audit = client.post('/api/audits', json={
+        'warehouse_id': warehouse['id'], 'period': '2026-12', 'audit_type': 'SELECTIVA',
+    }).json()
+    line = client.post(f"/api/audits/{audit['id']}/products", json={'code': 'SKU-CAT', 'description': 'Producto'}).json()
+    params = {'audit_id': audit['id'], 'audit_line_id': line['id']}
+    catalog_image = b'\xff\xd8\xffcontenido de catalogo\xff\xd9'
+    catalog = {'catalog_photo': ('catalogo.jpg', catalog_image, 'image/jpeg')}
+    first = client.post('/api/audit-evidence', params=params, files=catalog)
+    assert first.status_code == 201, first.text
+    assert first.json()['id'] is None
+    assert client.get('/api/audit-evidence').json() == []
+    first_photo = first.json()['catalog_photo_id']
+
+    original = b'foto original de prueba'
+    both = client.post('/api/audit-evidence', params=params,
+                       files={**catalog, 'file': ('original.jpg', original, 'image/jpeg')},
+                       data={'observation': 'Caja abierta'})
+    assert both.status_code == 201, both.text
+    second_photo = both.json()['catalog_photo_id']
+    gallery_url = f"/api/products/{line['product_id']}/photos"
+    gallery = client.get(gallery_url).json()
+    assert gallery[0]['id'] == first_photo and gallery[0]['is_primary']
+    assert client.get(gallery[0]['url']).content == catalog_image
+    assert client.post(f'/api/product-photos/{second_photo}/primary').status_code == 204
+    assert client.get(gallery_url).json()[0]['id'] == second_photo
+    assert client.delete(f'/api/product-photos/{second_photo}').status_code == 204
+    assert client.get(gallery_url).json()[0]['is_primary']
+    evidence = client.get('/api/audit-evidence').json()
+    assert len(evidence) == 1 and evidence[0]['note'] == 'Caja abierta'
+    assert client.get(evidence[0]['download_url']).content == original
+
+    master_upload = client.post(gallery_url, files={'file': ('referencia.jpg', catalog_image, 'image/jpeg')},
+                                data={'observation': 'Vista frontal'})
+    assert master_upload.status_code == 201, master_upload.text
+    master_id = master_upload.json()['id']
+    assert client.post(f'/api/product-photos/{master_id}/primary').status_code == 204
+    with SessionLocal() as db:
+        db.add(models.User(username='FOTOAUDIT', display_name='Auditor de prueba', role='USUARIO',
+                          permissions_json='["audits"]', password_hash=hash_password('PruebaFoto2026'),
+                          must_change_password=False))
+        db.commit()
+    with TestClient(app) as auditor:
+        assert auditor.post('/api/auth/login', json={'username': 'FOTOAUDIT', 'password': 'PruebaFoto2026'}).status_code == 200
+        visible = auditor.get(gallery_url).json()[0]
+        assert visible['id'] == master_id and visible['note'] == 'Vista frontal'
+        assert auditor.get(visible['url']).content == catalog_image
+        assert auditor.post(gallery_url, files={'file': ('otra.jpg', catalog_image, 'image/jpeg')}).status_code == 403
+
+
 def excel(headers, rows):
     book = Workbook()
     sheet = book.active
@@ -745,6 +818,202 @@ def test_stock_import_versions_and_current_base_are_scoped_to_location(client):
     history = client.get('/api/stock-imports').json()
     assert len(history) == 3
     assert {row['version'] for row in history if row['warehouse_id'] == warehouse['id'] and row['subwarehouse_id'] is None} == {1, 2}
+
+
+def test_stock_preview_is_read_only_and_confirms_the_reviewed_version(client):
+    warehouse = client.post('/api/warehouses', json={'name': 'Central'}).json()
+    params = {'warehouse_id': warehouse['id']}
+    headers = ['Código', 'Familia', 'Descripción', 'U.M.', 'Cantidad', 'Moneda', 'Costo', 'Lote']
+    rows = [['SKU-1', 'A', 'Arroz', 'KG', 4, 'PEN', 2, 'L1'], ['SKU-1', 'A', 'Arroz', 'KG', 2, 'PEN', 2, 'L2']]
+    bad = client.post('/api/stock-imports/preview', params=params, files={
+        'file': excel(headers, rows + [['SKU-2', 'A', 'Azúcar', 'KG', 'inválido', 'PEN', 1, 'L3']])})
+    assert bad.status_code == 200, bad.text
+    assert bad.json()['error_count'] == 1
+    assert 'Fila 4' in bad.json()['errors'][0]
+    preview = client.post('/api/stock-imports/preview', params=params, files={'file': excel(headers, rows)}).json()
+    assert preview['error_count'] == 0
+    assert (preview['skus'], preview['lines'], preview['next_version']) == (1, 2, 1)
+    assert preview['current_base'] is None
+    assert client.get('/api/stock-imports').json() == []
+    assert client.get('/api/products').json() == []
+
+    confirmed_params = {**params, 'expected_current_id': 0, 'expected_version': 1}
+    confirmed = client.post('/api/stock-imports', params=confirmed_params, files={'file': excel(headers, rows)})
+    assert confirmed.status_code == 200, confirmed.text
+    stale = client.post('/api/stock-imports', params=confirmed_params, files={'file': excel(headers, rows)})
+    assert stale.status_code == 409
+    assert len(client.get('/api/stock-imports').json()) == 1
+
+
+def test_stock_line_changes_preserve_products_and_existing_audit_snapshots(client):
+    warehouse = client.post('/api/warehouses', json={'name': 'Central'}).json()
+    headers = ['Código', 'Familia', 'Descripción', 'U.M.', 'Cantidad', 'Moneda', 'Costo', 'Lote']
+    rows = [['SKU-1', 'A', 'Arroz', 'KG', 4, 'PEN', 2, 'L1'], ['SKU-1', 'A', 'Arroz', 'KG', 2, 'PEN', 2, 'L2']]
+    created = client.post('/api/stock-imports', params={'warehouse_id': warehouse['id']}, files={'file': excel(headers, rows)})
+    assert created.status_code == 200, created.text
+    base_id = created.json()['import_id']
+    url = f'/api/stock-imports/{base_id}'
+    audit = client.post('/api/audits', json={'warehouse_id': warehouse['id'], 'period': '2026-12'})
+    assert audit.status_code == 201, audit.text
+    audit_lines = f"/api/audits/{audit.json()['id']}/lines"
+
+    line_id = client.get(url).json()['lines'][0]['id']
+    assert client.delete(f'{url}/lines/{line_id}').status_code == 204
+    assert len(client.get(url).json()['lines']) == 1
+    product = client.get('/api/products').json()[0]
+    line = {'product_id': product['id'], 'unit': 'KG', 'quantity': 7, 'unit_cost': 3, 'currency': 'USD', 'lot': 'L1'}
+    added = client.post(f'{url}/lines', json=line)
+    assert added.status_code == 201, added.text
+    assert client.post(f'{url}/lines', json=line).status_code == 409
+    removed = client.delete(f"{url}/lines/{added.json()['id']}/sku")
+    assert removed.json() == {'deleted': 2}
+    assert client.get(url).json()['lines'] == []
+    assert client.get('/api/products').json()[0]['id'] == product['id']
+    assert client.get(audit_lines).json()[0]['system_qty'] == 6
+
+
+def test_register_product_from_an_open_count_creates_master_and_pending_line(client):
+    warehouse = client.post('/api/warehouses', json={'name': 'Central'}).json()
+    audit = client.post('/api/audits', json={
+        'warehouse_id': warehouse['id'], 'period': '2026-12', 'audit_type': 'SELECTIVA',
+    })
+    assert audit.status_code == 201, audit.text
+    audit_id = audit.json()['id']
+    products_url = f'/api/audits/{audit_id}/products'
+    item = {'code': ' NUEVO-01 ', 'description': ' Artículo hallado ', 'unit': 'UND', 'currency': 'PEN'}
+    created = client.post(products_url, json=item)
+    assert created.status_code == 201, created.text
+    line = created.json()
+    assert (line['snapshot_code'], line['system_qty'], line['physical_qty'], line['snapshot_unit_cost']) == ('NUEVO-01', 0, None, None)
+    assert client.get('/api/products').json()[0]['id'] == line['product_id']
+    assert client.get(f'/api/audits/{audit_id}/summary').json()['pending'] == 1
+    assert client.get(f'/api/audits/{audit_id}/history').json()[0]['actor'] == 'TESTADMIN'
+    assert client.post(products_url, json={**item, 'code': 'nuevo-01'}).status_code == 409
+    closed_count = client.post(f'/api/audits/{audit_id}/complete-count', json={
+        'lines': [{'line_id': line['id'], 'physical_qty': 3}],
+    })
+    assert closed_count.status_code == 200, closed_count.text
+    assert closed_count.json()['complete'] is True
+    assert client.post(products_url, json={**item, 'code': 'NUEVO-02'}).status_code == 409
+    assert len(client.get('/api/products').json()) == 1
+
+
+def test_stock_overview_bulk_deletion_and_explicit_reactivation(client):
+    warehouse = client.post('/api/warehouses', json={'name': 'Central'}).json()
+    sub = client.post('/api/subwarehouses', json={'warehouse_id': warehouse['id'], 'name': 'Este'}).json()
+    headers = ['Código', 'Familia', 'Descripción', 'U.M.', 'Cantidad', 'Moneda', 'Costo']
+    params = {'warehouse_id': warehouse['id']}
+    sub_params = {**params, 'subwarehouse_id': sub['id']}
+
+    def upload(location, quantity):
+        response = client.post('/api/stock-imports', params=location, files={
+            'file': excel(headers, [['SKU-1', 'A', 'Arroz', 'KG', quantity, 'PEN', 2]])})
+        assert response.status_code == 200, response.text
+        return response.json()['import_id']
+
+    old_id, current_id, sub_id = upload(params, 1), upload(params, 2), upload(sub_params, 3)
+    product_id = client.get('/api/products').json()[0]['id']
+    assert client.patch(f'/api/products/{product_id}/status?active=0').status_code == 200
+    overview = '/api/stock-imports/overview'
+    assert client.get(overview).json()['summary'] == {'bases': 3, 'current': 2, 'historical': 1, 'skus': 1, 'inactive': 1}
+    assert client.get(overview, params=sub_params).json()['summary'] == {'bases': 1, 'current': 1, 'historical': 0, 'skus': 1, 'inactive': 1}
+
+    target = '/api/stock-imports/delete'
+    assert client.post(target, json={'ids': [current_id, 99999]}).status_code == 404
+    assert client.post(target, json={'ids': [current_id], 'current_ids': []}).status_code == 409
+    removed = client.post(target, json={'ids': [current_id, sub_id], 'current_ids': [current_id, sub_id]})
+    assert removed.status_code == 200, removed.text
+    assert removed.json() == {'deleted': 2}
+    assert client.post(target, json={'ids': [current_id, sub_id]}).json() == {'deleted': 0}
+    assert not client.get('/api/stock-imports/current', params=params).json()['exists']
+    assert not client.get('/api/stock-imports/current', params=sub_params).json()['exists']
+    assert client.post('/api/audits', json={**params, 'period': '2026-12'}).status_code == 409
+    deleted = client.get(f'/api/stock-imports/{current_id}').json()
+    assert deleted['base']['status'] == 'deleted'
+    assert deleted['base']['deleted_by'] == 'TESTADMIN'
+    assert deleted['base']['deleted_at']
+    assert deleted['lines'][0]['quantity'] == 2
+    assert client.post(f'/api/stock-imports/{current_id}/activate').status_code == 409
+    assert client.post(f'/api/stock-imports/{old_id}/activate').status_code == 200
+    assert client.get('/api/stock-imports/current', params=params).json()['id'] == old_id
+    assert not client.get('/api/stock-imports/current', params=sub_params).json()['exists']
+    latest_id = upload(params, 4)
+    assert client.get(f'/api/stock-imports/{latest_id}').json()['base']['version'] == 3
+
+
+def test_warehouse_stock_summary_deduplicates_skus_and_keeps_currencies_and_locations(client):
+    warehouse = client.post('/api/warehouses', json={'name': 'Central'}).json()
+    other = client.post('/api/warehouses', json={'name': 'Independiente'}).json()
+    sub = client.post('/api/subwarehouses', json={'warehouse_id': warehouse['id'], 'name': 'Este'}).json()
+    empty = client.post('/api/subwarehouses', json={'warehouse_id': warehouse['id'], 'name': 'Oeste'}).json()
+    headers = ['Código', 'Familia', 'Descripción', 'U.M.', 'Cantidad', 'Moneda', 'Costo', 'Lote']
+
+    def upload(rows, sub_id=None):
+        params = {'warehouse_id': warehouse['id']}
+        if sub_id is not None:
+            params['subwarehouse_id'] = sub_id
+        response = client.post('/api/stock-imports', params=params, files={'file': excel(headers, rows)})
+        assert response.status_code == 200, response.text
+        return response.json()['import_id']
+
+    upload([['ANTIGUO', 'A', 'Base anterior', 'UND', 100, 'EUR', 10, '']])
+    primary_id = upload([['SKU-1', 'A', 'Arroz', 'KG', 4, 'PEN', 3, 'L1'],
+                         ['SKU-1', 'A', 'Arroz', 'KG', 2, 'PEN', 3, 'L2'],
+                         ['SKU-2', 'A', 'Azúcar', 'KG', 0, 'USD', 10, '']])
+    sub_id = upload([['SKU-1', 'A', 'Arroz', 'KG', -1, 'PEN', 3, ''],
+                     ['SKU-3', 'A', 'Avena', 'KG', 2, 'USD', 5, '']], sub['id'])
+    archive_id = upload([['RETIRADO', 'A', 'Otra base', 'UND', 100, 'EUR', 10, '']], empty['id'])
+    assert client.post('/api/stock-imports/delete', json={'ids': [archive_id]}).status_code == 200
+
+    summary = client.get('/api/warehouses/stock-summary')
+    assert summary.status_code == 200, summary.text
+    groups = {group['warehouse_id']: group for group in summary.json()}
+    central = groups[warehouse['id']]
+    assert central['total_locations'] == 3
+    assert central['skus'] == 3
+    assert central['valuation'] == {'PEN': 15, 'USD': 10}
+    assert groups[other['id']]['locations'] == []
+    assert groups[other['id']]['total_locations'] == 1
+    locations = {row['subwarehouse_id']: row for row in central['locations']}
+    assert set(locations) == {None, sub['id']}
+    assert (locations[None]['base_id'], locations[None]['version'], locations[None]['skus']) == (primary_id, 2, 2)
+    assert locations[None]['valuation'] == {'PEN': 18, 'USD': 0}
+    assert locations[sub['id']]['valuation'] == {'PEN': -3, 'USD': 10}
+
+    with SessionLocal() as db:
+        db.add(models.User(username='ALMACENERO', display_name='Almacenero', role='USUARIO',
+                           permissions_json='["warehouses"]', password_hash=hash_password('Almacenero2026'),
+                           must_change_password=False))
+        db.commit()
+    with TestClient(app) as warehouse_client:
+        assert warehouse_client.post('/api/auth/login', json={
+            'username': 'ALMACENERO', 'password': 'Almacenero2026'}).status_code == 200
+        assert warehouse_client.get('/api/warehouses/stock-summary').status_code == 200
+        detail_url = f"/api/warehouses/{warehouse['id']}/stock"
+        detail = warehouse_client.get(detail_url, params={'subwarehouse_id': sub['id']})
+        assert detail.status_code == 200, detail.text
+        assert detail.json()['base']['id'] == sub_id
+        assert all(line['id'] for line in detail.json()['lines'])
+        assert warehouse_client.get(detail_url, params={'subwarehouse_id': empty['id']}).status_code == 404
+        assert warehouse_client.get(f"/api/warehouses/{other['id']}/stock", params={'subwarehouse_id': sub['id']}).status_code == 400
+        assert warehouse_client.get(f'/api/stock-imports/{sub_id}').status_code == 403
+
+
+def test_legacy_stock_location_retains_versions_without_reactivating_on_deletion(client):
+    warehouse_id = client.post('/api/warehouses', json={'name': 'Central'}).json()['id']
+    with SessionLocal() as db:
+        old = models.StockImport(warehouse_id=warehouse_id, import_name='Anterior')
+        latest = models.StockImport(warehouse_id=warehouse_id, import_name='Vigente')
+        db.add_all([old, latest])
+        db.commit()
+        old_id, latest_id = old.id, latest.id
+
+    current_url = '/api/stock-imports/current'
+    assert client.get(current_url, params={'warehouse_id': warehouse_id}).json()['id'] == latest_id
+    assert client.post('/api/stock-imports/delete', json={'ids': [latest_id]}).status_code == 200
+    assert not client.get(current_url, params={'warehouse_id': warehouse_id}).json()['exists']
+    earlier = client.get(f'/api/stock-imports/{old_id}').json()['base']
+    assert (earlier['status'], earlier['version']) == ('historical', 1)
 
 
 def test_stock_import_accepts_the_exact_master_headers(client):

@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
-from sqlalchemy import String, Integer, Float, Boolean, DateTime, ForeignKey, Text
+from sqlalchemy import String, Integer, Float, Boolean, DateTime, ForeignKey, Text, LargeBinary
+from sqlalchemy.dialects.mysql import MEDIUMBLOB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from .database import Base
 
@@ -39,6 +40,16 @@ class Product(Base):
     alternate_code: Mapped[str] = mapped_column(String(100), default="")
     currency: Mapped[str] = mapped_column(String(10), default="PEN")
     observations: Mapped[str] = mapped_column(Text, default="")
+
+class ProductPhoto(Base):
+    __tablename__ = "product_photos"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    product_id: Mapped[int] = mapped_column(ForeignKey("products.id"), index=True)
+    image: Mapped[bytes] = mapped_column(LargeBinary().with_variant(MEDIUMBLOB, "mysql"))
+    note: Mapped[str] = mapped_column(Text, default="")
+    is_primary: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
 
 class Audit(Base):
     __tablename__ = "audits"
@@ -98,6 +109,10 @@ class StockImport(Base):
     subwarehouse_id: Mapped[int | None] = mapped_column(ForeignKey("subwarehouses.id"), nullable=True, index=True)
     import_name: Mapped[str] = mapped_column(String(150), default="")
     imported_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    # NULL identifies a legacy version whose location has yet to be managed explicitly.
+    is_current: Mapped[bool | None] = mapped_column(Boolean)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deleted_by: Mapped[str | None] = mapped_column(String(40))
     lines: Mapped[list["StockLine"]] = relationship(back_populates="stock_import", cascade="all, delete-orphan")
 
 class StockLine(Base):
@@ -113,6 +128,7 @@ class StockLine(Base):
     unit_cost: Mapped[float] = mapped_column(Float, default=0)
     location_code: Mapped[str] = mapped_column(String(80), default="")
     lot: Mapped[str] = mapped_column(String(80), default="")
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     stock_import: Mapped["StockImport"] = relationship(back_populates="lines")
 
 

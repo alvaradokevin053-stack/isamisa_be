@@ -1,4 +1,4 @@
-from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Request, Response
+from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
@@ -11,29 +11,38 @@ from datetime import date, datetime, time, timedelta, timezone
 import math
 import json
 import uuid
-import unicodedata
 import secrets
 from openpyxl import load_workbook
 from .config import settings
 from .database import Base, engine, get_db, SessionLocal
 from . import models, schemas
 from .security import MODULES, hash_password, hash_session_token, serialize_permissions, verify_password
+from .stock import available_stock_lines, current_stock_base, current_stock_data, router as stock_router, warehouse_stock_summary
+
+
+def ensure_compatibility_columns(table, definitions):
+    columns = {column["name"] for column in inspect(engine).get_columns(table)}
+    for name, definition in definitions.items():
+        if name not in columns:
+            try:
+                with engine.begin() as conn:
+                    conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+            except DBAPIError:
+                # Another API instance may have added the column during startup.
+                if not any(column["name"] == name for column in inspect(engine).get_columns(table)):
+                    raise
 
 
 def ensure_user_deletion_column():
-    try:
-        with engine.begin() as conn:
-            columns = inspect(conn).get_columns("users")
-            if all(column["name"] != "deleted_at" for column in columns):
-                conn.exec_driver_sql("ALTER TABLE users ADD COLUMN deleted_at DATETIME")
-    except DBAPIError:
-        # Another API instance may have added the column during startup.
-        if all(column["name"] != "deleted_at" for column in inspect(engine).get_columns("users")):
-            raise
+    ensure_compatibility_columns("users", {"deleted_at": "DATETIME"})
 
 
 Base.metadata.create_all(bind=engine)
 ensure_user_deletion_column()
+ensure_compatibility_columns("stock_imports", {
+    "is_current": "BOOLEAN", "deleted_at": "DATETIME", "deleted_by": "VARCHAR(40)",
+})
+ensure_compatibility_columns("stock_lines", {"deleted_at": "DATETIME"})
 # Compatibility migration for existing local SQLite installations.
 if engine.dialect.name == "sqlite":
     with engine.begin() as conn:
@@ -92,6 +101,7 @@ app = FastAPI(
     description="API de G.I. ISAMISA",
     openapi_url=None if settings.production else "/openapi.json",
 )
+app.include_router(stock_router)
 
 SESSION_COOKIE = "isamisa_session"
 SESSION_HOURS = 8
@@ -149,6 +159,10 @@ def required_modules(path: str, method: str) -> tuple[str, ...] | None:
         if method == "GET" and path in ("/api/warehouses", "/api/subwarehouses"):
             return ("dashboard", "master_data", "warehouses", "audits", "labels", "reports")
         return ("warehouses",)
+    if path.startswith("/api/product-photos/"):
+        return ("master_data", "audits") if method == "GET" else ("master_data",)
+    if path.startswith("/api/products/") and path.endswith("/photos"):
+        return ("master_data", "audits") if method == "GET" else ("master_data",)
     if path == "/api/products" or path.startswith("/api/products/"):
         if method == "GET":
             return ("master_data", "audits", "labels")
@@ -247,14 +261,14 @@ def require_admin(request: Request) -> models.User:
     return user
 
 
-def begin_user_write(db: Session):
+def begin_sqlite_write(db: Session):
     # SQLite ignores FOR UPDATE, so reserve the write transaction before reading.
     if db.get_bind().dialect.name == "sqlite":
         db.connection().exec_driver_sql("BEGIN IMMEDIATE")
 
 
 def lock_managed_user(db: Session, admin_id: int, user_id: int) -> models.User | None:
-    begin_user_write(db)
+    begin_sqlite_write(db)
     users = db.scalars(select(models.User).where(
         models.User.id.in_((admin_id, user_id)),
     ).order_by(models.User.id).with_for_update())
@@ -283,7 +297,7 @@ def login(payload: schemas.LoginIn, response: Response, db: Session = Depends(ge
         raise HTTPException(401, "Usuario o contraseña incorrectos.")
 
     verified_hash = user.password_hash
-    begin_user_write(db)
+    begin_sqlite_write(db)
     user = db.get(models.User, user.id, populate_existing=True, with_for_update=True)
     if not user or not user.active or user.deleted_at is not None or user.password_hash != verified_hash:
         raise HTTPException(401, "Usuario o contraseña incorrectos.")
@@ -331,7 +345,7 @@ def change_password(
     db: Session = Depends(get_db),
     authenticated_user: models.User = Depends(require_current_user),
 ):
-    begin_user_write(db)
+    begin_sqlite_write(db)
     user = db.get(models.User, authenticated_user.id, with_for_update=True)
     if not user or not user.active or user.deleted_at is not None:
         raise HTTPException(401, "La sesión ya no es válida.")
@@ -441,25 +455,6 @@ def reset_user_password(
     db.commit()
     return {"ok": True}
 
-def normalize_stock_header(value):
-    normalized=unicodedata.normalize("NFKD",str(value or "")).encode("ascii","ignore").decode("ascii").lower()
-    return "".join(character for character in normalized if character.isalnum())
-
-def parse_stock_number(value):
-    if value is None or str(value).strip()=="":
-        return 0.0
-    if isinstance(value,(int,float)):
-        return float(value)
-    text=str(value).strip().replace("\u00a0","").replace(" ","")
-    if "," in text and "." in text:
-        if text.rfind(",")>text.rfind("."):
-            text=text.replace(".","").replace(",",".")
-        else:
-            text=text.replace(",","")
-    elif "," in text:
-        text=text.replace(",",".")
-    return float(text)
-
 @app.get("/api/health")
 def health():
     try:
@@ -482,6 +477,20 @@ def dashboard(db: Session = Depends(get_db)):
         models.Audit.status.in_(("EN_PROCESO", "EVALUACION", "CONCILIACION", "CIERRE"))
     )) or 0
     return {"warehouses": warehouses, "products": products, "audits": audits, "active_audits": active}
+
+@app.get("/api/warehouses/stock-summary")
+def list_warehouse_stock(db: Session = Depends(get_db)):
+    return warehouse_stock_summary(db)
+
+
+@app.get("/api/warehouses/{warehouse_id}/stock")
+def warehouse_stock_detail(warehouse_id: int, subwarehouse_id: int | None = None, db: Session = Depends(get_db)):
+    stock = current_stock_data(db, warehouse_id, subwarehouse_id, with_line_ids=True)
+    if not stock["exists"]:
+        raise HTTPException(404, "Esta ubicación no tiene una base de stock vigente.")
+    lines = stock.pop("lines")
+    return {"base": {**stock, "is_current": True, "status": "current", "lines": len(lines)}, "lines": lines}
+
 
 @app.get("/api/warehouses", response_model=list[schemas.WarehouseOut])
 def list_warehouses(db: Session = Depends(get_db)):
@@ -579,6 +588,85 @@ def create_product(payload: schemas.ProductIn, db: Session = Depends(get_db)):
         db.rollback()
         raise HTTPException(409, "El código de producto ya existe.")
 
+
+@app.get("/api/products/{product_id}/photos")
+def list_product_photos(product_id: int, db: Session = Depends(get_db)):
+    photos = db.execute(select(models.ProductPhoto.id, models.ProductPhoto.note, models.ProductPhoto.is_primary,
+                               models.ProductPhoto.created_at).where(models.ProductPhoto.product_id == product_id)
+                        .order_by(models.ProductPhoto.is_primary.desc(), models.ProductPhoto.id.desc())).all()
+    return [{"id": photo.id, "note": photo.note, "is_primary": photo.is_primary,
+             "created_at": photo.created_at, "url": f"/api/product-photos/{photo.id}/file"} for photo in photos]
+
+
+def add_product_photo(db: Session, product_id: int, file: UploadFile, note: str):
+    image = file.file.read(2 * 1024 * 1024 + 1)
+    if len(image) > 2 * 1024 * 1024:
+        raise HTTPException(413, "La foto de catálogo supera el límite de 2 MB.")
+    if not image.startswith(b"\xff\xd8\xff") or not image.endswith(b"\xff\xd9"):
+        raise HTTPException(422, "Prepara la foto de catálogo en formato JPEG antes de guardarla.")
+    if db.get(models.Product, product_id, with_for_update=True) is None:
+        raise HTTPException(404, "Producto no encontrado.")
+    existing = db.scalar(select(models.ProductPhoto.id).where(models.ProductPhoto.product_id == product_id)
+                         .limit(1).with_for_update())
+    photo = models.ProductPhoto(product_id=product_id, image=image, note=note, is_primary=existing is None)
+    db.add(photo)
+    return photo
+
+
+@app.post("/api/products/{product_id}/photos", status_code=201)
+def create_product_photo(product_id: int, file: UploadFile = File(...), observation: str = Form(default=""),
+                         db: Session = Depends(get_db)):
+    note = observation.strip()
+    if len(note) > 1000:
+        raise HTTPException(422, "La observación puede tener hasta 1000 caracteres.")
+    begin_sqlite_write(db)
+    photo = add_product_photo(db, product_id, file, note)
+    db.commit()
+    return {"id": photo.id}
+
+
+@app.get("/api/product-photos/{photo_id}/file")
+def product_photo_file(photo_id: int, db: Session = Depends(get_db)):
+    image = db.scalar(select(models.ProductPhoto.image).where(models.ProductPhoto.id == photo_id))
+    if image is None:
+        raise HTTPException(404, "Foto de catálogo no encontrada.")
+    return Response(image, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+
+
+def lock_product_photo(photo_id: int, db: Session):
+    begin_sqlite_write(db)
+    product_id = db.scalar(select(models.ProductPhoto.product_id).where(models.ProductPhoto.id == photo_id))
+    if product_id is None:
+        raise HTTPException(404, "Foto de catálogo no encontrada.")
+    db.get(models.Product, product_id, with_for_update=True)
+    photo = db.get(models.ProductPhoto, photo_id, with_for_update=True)
+    if photo is None:
+        raise HTTPException(404, "Foto de catálogo no encontrada.")
+    return photo
+
+
+@app.post("/api/product-photos/{photo_id}/primary", status_code=204)
+def make_product_photo_primary(photo_id: int, db: Session = Depends(get_db)):
+    photo = lock_product_photo(photo_id, db)
+    current = db.scalars(select(models.ProductPhoto).where(models.ProductPhoto.product_id == photo.product_id,
+                                                        models.ProductPhoto.is_primary.is_(True)).with_for_update()).all()
+    for item in current:
+        item.is_primary = False
+    photo.is_primary = True
+    db.commit()
+
+
+@app.delete("/api/product-photos/{photo_id}", status_code=204)
+def delete_product_photo(photo_id: int, db: Session = Depends(get_db)):
+    photo = lock_product_photo(photo_id, db)
+    if photo.is_primary:
+        replacement = db.scalar(select(models.ProductPhoto).where(models.ProductPhoto.product_id == photo.product_id,
+                                  models.ProductPhoto.id != photo_id).order_by(models.ProductPhoto.id.desc()).limit(1).with_for_update())
+        if replacement is not None:
+            replacement.is_primary = True
+    db.delete(photo)
+    db.commit()
+
 @app.put("/api/products/{product_id}", response_model=schemas.ProductOut)
 def update_product(product_id: int, payload: schemas.ProductIn, db: Session = Depends(get_db)):
     item=db.get(models.Product,product_id)
@@ -674,23 +762,21 @@ def create_audit(payload: schemas.AuditIn, db: Session = Depends(get_db)):
     ).limit(1))
     if open_audit:
         raise HTTPException(409, f"Ya existe una auditoría abierta para esta ubicación: {open_audit.number}.")
-    last_import = db.scalar(select(models.StockImport).where(
-        models.StockImport.warehouse_id == payload.warehouse_id,
-        models.StockImport.subwarehouse_id == payload.subwarehouse_id
-    ).order_by(models.StockImport.imported_at.desc(), models.StockImport.id.desc()).limit(1))
+    last_import = current_stock_base(db, payload.warehouse_id, payload.subwarehouse_id)
     if payload.audit_type == "GENERAL" and not last_import:
         raise HTTPException(409, "No hay una base de stock cargada para esta ubicación. Carga la data maestra antes de crear la auditoría.")
+    stock_lines = available_stock_lines(db, last_import.id) if last_import and payload.audit_type == "GENERAL" else []
+    if payload.audit_type == "GENERAL" and not stock_lines:
+        raise HTTPException(409, "La base de stock vigente está vacía. Agrega SKUs antes de crear la auditoría.")
     item = models.Audit(**payload.model_dump(exclude={"number"}), number=f"PENDING-{uuid.uuid4().hex}")
     db.add(item)
     try:
         db.flush()
         item.number = f"AUD-{item.created_at.year}-{item.id:06d}"
-        # La última carga para esta ubicación representa una fotografía del stock,
-        # no la suma histórica de todas las cargas.
         item.snapshot_at = last_import.imported_at if last_import else models.utcnow()
         if last_import and item.audit_type == "GENERAL":
             grouped = defaultdict(lambda: {"quantity": 0.0, "line": None})
-            for stock_line in last_import.lines:
+            for stock_line in stock_lines:
                 key = stock_line.code.strip()
                 if not key:
                     continue
@@ -737,32 +823,18 @@ def list_audit_lines(audit_id: int, db: Session = Depends(get_db)):
         for row in rows
     ]
 
-@app.post("/api/audits/{audit_id}/lines", response_model=schemas.AuditLineOut, status_code=201)
-def add_audit_line(audit_id: int, payload: schemas.AuditLineIn, db: Session = Depends(get_db)):
-    audit = db.get(models.Audit, audit_id)
+def lock_counting_audit(audit_id: int, db: Session):
+    begin_sqlite_write(db)
+    audit = db.get(models.Audit, audit_id, with_for_update=True)
     if not audit:
         raise HTTPException(404, "Auditoría no encontrada.")
     if audit.status != "EN_PROCESO":
         raise HTTPException(409, "La auditoría no está abierta para conteo.")
-    product = db.get(models.Product, payload.product_id)
-    if not product:
-        raise HTTPException(404, "Producto no encontrado.")
-    existing = db.scalar(select(models.AuditLine).where(models.AuditLine.audit_id == audit_id, models.AuditLine.product_id == payload.product_id))
-    if existing:
-        raise HTTPException(409, "El producto ya tiene una línea en esta auditoría.")
-    system_qty = payload.system_qty
-    if system_qty is None:
-        latest_import = db.scalar(select(models.StockImport).where(
-            models.StockImport.warehouse_id == audit.warehouse_id,
-            models.StockImport.subwarehouse_id == audit.subwarehouse_id,
-        ).order_by(models.StockImport.imported_at.desc(), models.StockImport.id.desc()).limit(1))
-        system_qty = 0
-        if latest_import:
-            system_qty = sum(
-                stock_line.quantity for stock_line in latest_import.lines
-                if stock_line.code.strip() == product.code
-            )
-    row = models.AuditLine(audit_id=audit_id, product_id=payload.product_id, system_qty=system_qty,
+    return audit
+
+
+def append_count_line(db, audit, product, payload, system_qty, *, action="AGREGAR_PRODUCTO", actor=None):
+    row = models.AuditLine(audit_id=audit.id, product_id=product.id, system_qty=system_qty,
         snapshot_code=product.code, snapshot_description=product.description,
         snapshot_family=product.family, snapshot_unit=product.unit,
         snapshot_unit_cost=product.unit_cost, snapshot_currency=product.currency,
@@ -771,13 +843,57 @@ def add_audit_line(audit_id: int, payload: schemas.AuditLineIn, db: Session = De
         reason=payload.reason, notes=payload.notes)
     db.add(row)
     db.flush()
-    db.add(models.AuditLog(audit_id=audit.id, audit_line_id=row.id, actor=audit.responsible,
-        action="AGREGAR_PRODUCTO", details=f"Producto {product.code} agregado a la auditoría"))
+    db.add(models.AuditLog(audit_id=audit.id, audit_line_id=row.id, actor=actor or audit.responsible,
+        action=action, details=f"Producto {product.code} agregado a la auditoría"))
+    return row
+
+
+@app.post("/api/audits/{audit_id}/lines", response_model=schemas.AuditLineOut, status_code=201)
+def add_audit_line(audit_id: int, payload: schemas.AuditLineIn, db: Session = Depends(get_db)):
+    audit = lock_counting_audit(audit_id, db)
+    product = db.get(models.Product, payload.product_id)
+    if not product:
+        raise HTTPException(404, "Producto no encontrado.")
+    existing = db.scalar(select(models.AuditLine).where(models.AuditLine.audit_id == audit_id, models.AuditLine.product_id == payload.product_id))
+    if existing:
+        raise HTTPException(409, "El producto ya tiene una línea en esta auditoría.")
+    system_qty = payload.system_qty
+    if system_qty is None:
+        latest_import = current_stock_base(db, audit.warehouse_id, audit.subwarehouse_id)
+        system_qty = 0
+        if latest_import:
+            system_qty = sum(
+                stock_line.quantity for stock_line in available_stock_lines(db, latest_import.id)
+                if stock_line.code.strip() == product.code
+            )
+    row = append_count_line(db, audit, product, payload, system_qty)
     db.commit()
     db.refresh(row)
     result = schemas.AuditLineOut.model_validate(row).model_dump()
     result["difference"] = None if row.physical_qty is None else row.physical_qty-row.system_qty
     return result
+
+
+@app.post("/api/audits/{audit_id}/products", response_model=schemas.AuditLineOut, status_code=201)
+def register_audit_product(audit_id: int, payload: schemas.AuditProductIn, db: Session = Depends(get_db),
+                           user: models.User = Depends(require_current_user)):
+    audit = lock_counting_audit(audit_id, db)
+    duplicate_message = "El SKU ya está registrado en el maestro de productos."
+    if db.scalar(select(models.Product.id).where(func.lower(models.Product.code) == payload.code.lower()).limit(1)):
+        raise HTTPException(409, duplicate_message)
+    product = models.Product(**payload.model_dump(exclude={"unit_cost"}), unit_cost=payload.unit_cost or 0)
+    db.add(product)
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, duplicate_message) from exc
+    row = append_count_line(db, audit, product, schemas.AuditLineIn(product_id=product.id), 0,
+                            action="REGISTRAR_PRODUCTO", actor=user.username)
+    row.snapshot_unit_cost = payload.unit_cost
+    db.commit()
+    db.refresh(row)
+    return row
 
 
 @app.post("/api/products/import")
@@ -814,104 +930,6 @@ def import_products(file: UploadFile = File(...), db: Session = Depends(get_db))
     except Exception as ex:
         db.rollback(); raise HTTPException(400, f'No se pudo procesar el archivo: {ex}')
 
-
-@app.get("/api/stock-imports")
-def list_stock_imports(db: Session = Depends(get_db)):
-    imports=db.scalars(select(models.StockImport).order_by(models.StockImport.imported_at, models.StockImport.id)).all()
-    result=[]
-    versions=defaultdict(int)
-    for i in imports:
-        location=(i.warehouse_id,i.subwarehouse_id)
-        versions[location]+=1
-        w=db.get(models.Warehouse,i.warehouse_id)
-        sub=db.get(models.Subwarehouse,i.subwarehouse_id) if i.subwarehouse_id else None
-        label=f"{w.code} · {w.name}" if w else ""
-        if sub: label+=f" / {sub.code} · {sub.name}"
-        result.append({"id":i.id,"warehouse_id":i.warehouse_id,"subwarehouse_id":i.subwarehouse_id,"warehouse_name":w.name if w else "","subwarehouse_name":sub.name if sub else "","warehouse_label":label,"import_name":i.import_name,"imported_at":i.imported_at.isoformat(),"version":versions[location],"lines":len(i.lines),"products":len(set(l.code for l in i.lines))})
-    return list(reversed(result))
-
-@app.get("/api/stock-imports/current")
-def current_stock_import(warehouse_id: int, subwarehouse_id: int | None = None, db: Session = Depends(get_db)):
-    warehouse=db.get(models.Warehouse,warehouse_id)
-    if not warehouse: raise HTTPException(404,"Almacén no encontrado.")
-    sub=db.get(models.Subwarehouse,subwarehouse_id) if subwarehouse_id else None
-    if subwarehouse_id and (not sub or sub.warehouse_id!=warehouse_id):
-        raise HTTPException(400,"El subalmacén no pertenece al almacén seleccionado.")
-    location_imports=db.scalars(select(models.StockImport).where(
-        models.StockImport.warehouse_id==warehouse_id,
-        models.StockImport.subwarehouse_id==subwarehouse_id
-    ).order_by(models.StockImport.imported_at,models.StockImport.id)).all()
-    imp=location_imports[-1] if location_imports else None
-    label=f"{warehouse.code} · {warehouse.name}"
-    if sub: label+=f" / {sub.code} · {sub.name}"
-    result={"exists":bool(imp),"warehouse_id":warehouse_id,"subwarehouse_id":subwarehouse_id,
-            "warehouse_name":warehouse.name,"subwarehouse_name":sub.name if sub else "",
-            "warehouse_label":label,"version":len(location_imports),"lines":[]}
-    if not imp: return result
-    result.update({"id":imp.id,"import_name":imp.import_name,"imported_at":imp.imported_at.isoformat(),
-                   "products":len(set(line.code for line in imp.lines)),"lines_count":len(imp.lines),
-                   "lines":[{"code":line.code,"family":line.family,"description":line.description,
-                             "unit":line.unit,"quantity":line.quantity,"currency":line.currency,
-                             "unit_cost":line.unit_cost,"location":line.location_code,"lot":line.lot,
-                             "total":line.quantity*line.unit_cost}
-                            for line in imp.lines]})
-    return result
-
-@app.get("/api/stock-imports/{import_id}/lines")
-def stock_import_lines(import_id: int, db: Session = Depends(get_db)):
-    imp=db.get(models.StockImport,import_id)
-    if not imp: raise HTTPException(404,"Carga no encontrada")
-    return [{"code":l.code,"family":l.family,"description":l.description,"unit":l.unit,"quantity":l.quantity,"currency":l.currency,"unit_cost":l.unit_cost,"location":l.location_code,"lot":l.lot,"total":l.quantity*l.unit_cost} for l in imp.lines]
-
-@app.post("/api/stock-imports")
-def import_stock(file: UploadFile = File(...), warehouse_id: int = 0, subwarehouse_id: int | None = None, import_name: str = "", db: Session = Depends(get_db)):
-    warehouse=db.get(models.Warehouse,warehouse_id)
-    if not warehouse: raise HTTPException(400,"Seleccione un almacén principal válido.")
-    if not warehouse.active: raise HTTPException(400,"El almacén seleccionado está inactivo.")
-    sub=None
-    if subwarehouse_id:
-        sub=db.get(models.Subwarehouse,subwarehouse_id)
-        if not sub or sub.warehouse_id!=warehouse_id: raise HTTPException(400,"El subalmacén no pertenece al almacén seleccionado.")
-        if not sub.active or not warehouse.active: raise HTTPException(400,"El almacén o subalmacén seleccionado está inactivo.")
-    try:
-        ws=load_workbook(BytesIO(file.file.read()),data_only=True).active
-        headers=[normalize_stock_header(c.value) for c in ws[1]]
-        aliases={'code':{'codigo','code'},'family':{'familia','family'},'description':{'descripcion','description'},'unit':{'um','unidad','unit'},'quantity':{'cantidad','stock','qty'},'currency':{'moneda','currency'},'unit_cost':{'costo','cost','costounitario','unitcost'},'location':{'ubicacion','ubicación','location','nubicacion','número ubicacion','numero ubicacion'},'lot':{'lote','lot','batch'}}
-        idx={k:next((position for position,header in enumerate(headers) if header in names),None) for k,names in aliases.items()}
-        missing=[k for k in ['code','family','description','unit','quantity','currency','unit_cost'] if idx[k] is None]
-        if missing: raise ValueError('Columnas faltantes: '+', '.join(missing))
-        imp=models.StockImport(warehouse_id=warehouse_id,subwarehouse_id=subwarehouse_id,import_name=import_name or file.filename or 'Carga de stock')
-        db.add(imp); db.flush(); added=0; errors=[]; new_products={}
-        for n,row in enumerate(ws.iter_rows(min_row=2,values_only=True),2):
-            code=str(row[idx['code']] or '').strip() if row[idx['code']] is not None else ''
-            if not code: continue
-            try:
-                try: qty=parse_stock_number(row[idx['quantity']])
-                except (TypeError,ValueError) as ex: raise ValueError(f'Cantidad inválida: {ex}') from ex
-                try: cost=parse_stock_number(row[idx['unit_cost']])
-                except (TypeError,ValueError) as ex: raise ValueError(f'Costo inválido: {ex}') from ex
-                if not math.isfinite(qty): raise ValueError('Cantidad debe ser un número finito')
-                if not math.isfinite(cost): raise ValueError('Costo debe ser un número finito')
-                family=str(row[idx['family']] or '').strip(); desc=str(row[idx['description']] or '').strip(); unit=str(row[idx['unit']] or 'UND').strip(); currency=str(row[idx['currency']] or 'PEN').strip().upper()
-                location=str(row[idx['location']] or '').strip() if idx['location'] is not None else ''
-                lot=str(row[idx['lot']] or '').strip() if idx['lot'] is not None else ''
-                if currency not in ('PEN','USD','EUR'): raise ValueError('Moneda debe ser PEN, USD o EUR')
-                db.add(models.StockLine(stock_import_id=imp.id,code=code,family=family,description=desc,unit=unit,quantity=qty,currency=currency,unit_cost=cost,location_code=location,lot=lot)); added+=1
-                product=db.scalar(select(models.Product).where(models.Product.code==code))
-                product=product or new_products.get(code)
-                if product:
-                    product.family=family or product.family; product.description=desc or product.description; product.unit=unit or product.unit; product.unit_cost=cost; product.currency=currency
-                else:
-                    product=models.Product(code=code,family=family,description=desc,unit=unit,unit_cost=cost,currency=currency)
-                    db.add(product); new_products[code]=product
-            except Exception as ex: errors.append(f'Fila {n}: {ex}')
-        if errors:
-            raise ValueError(f"{len(errors)} fila(s) inválida(s): {'; '.join(errors[:10])}")
-        if not added: raise ValueError("No se encontraron líneas válidas para importar")
-        db.flush()
-        db.commit(); return {"import_id":imp.id,"added":added,"errors":errors,"warehouse":f"{warehouse.name}"+(f" / {sub.name}" if sub else "")}
-    except Exception as ex:
-        db.rollback(); raise HTTPException(400,f"No se pudo procesar el Excel: {ex}")
 
 @app.post("/api/audits/{audit_id}/import-base")
 def import_audit_base(audit_id: int, file: UploadFile = File(...), db: Session = Depends(get_db)):
@@ -1061,11 +1079,7 @@ def update_audit_line_reconciliation(line_id: int, payload: schemas.AuditLineRec
 
 @app.post("/api/audits/{audit_id}/complete-count")
 def complete_audit_count(audit_id: int, payload: schemas.AuditCountBatch, db: Session = Depends(get_db)):
-    audit = db.get(models.Audit, audit_id)
-    if not audit:
-        raise HTTPException(404, "Auditoría no encontrada.")
-    if audit.status != "EN_PROCESO":
-        raise HTTPException(409, "La auditoría no está abierta para conteo.")
+    audit = lock_counting_audit(audit_id, db)
 
     lines = db.scalars(select(models.AuditLine).where(models.AuditLine.audit_id == audit_id)).all()
     if not lines:
@@ -1588,43 +1602,64 @@ def list_evidence(db:Session=Depends(get_db)):
 
 @app.post("/api/audit-evidence",status_code=201)
 def upload_evidence(warehouse_id:int|None=None, finding_id:int|None=None, audit_id:int|None=None,
-                    audit_line_id:int|None=None, note:str="", file:UploadFile=File(...),
-                    db:Session=Depends(get_db)):
+                    audit_line_id:int|None=None, note:str="", file:UploadFile | None=File(default=None),
+                    catalog_photo: UploadFile | None = File(default=None),
+                    observation: str | None = Form(default=None), db:Session=Depends(get_db)):
+    if file is None and catalog_photo is None:
+        raise HTTPException(422, "Selecciona un archivo de evidencia o una foto de catálogo.")
+    note = (observation if observation is not None else note).strip()
+    if file is not None and audit_line_id is not None and not note:
+        raise HTTPException(422, "Escribe una observación para adjuntar la evidencia al producto.")
+    if (observation is not None or audit_line_id is not None) and len(note) > 1000:
+        raise HTTPException(422, "La observación puede tener hasta 1000 caracteres.")
+    if audit_id or audit_line_id:
+        begin_sqlite_write(db)
     line = db.get(models.AuditLine, audit_line_id) if audit_line_id else None
     if audit_line_id and not line: raise HTTPException(404,"Línea de auditoría no encontrada")
-    audit = db.get(models.Audit, audit_id) if audit_id else None
+    if catalog_photo is not None and line is None:
+        raise HTTPException(422, "Selecciona el producto de la toma para guardar su foto de catálogo.")
+    audit = db.get(models.Audit, audit_id, with_for_update=True) if audit_id else None
     if audit_id and not audit: raise HTTPException(404,"Auditoría no encontrada")
     if line and audit_id and line.audit_id != audit.id: raise HTTPException(400,"La línea no pertenece a la auditoría")
-    if line and not audit: audit = db.get(models.Audit, line.audit_id)
+    if line and not audit: audit = db.get(models.Audit, line.audit_id, with_for_update=True)
     if audit and audit.status not in ("EN_PROCESO", "CONCILIACION"): raise HTTPException(409,"La auditoría está cerrada")
     if audit:
         if warehouse_id is not None and warehouse_id != audit.warehouse_id: raise HTTPException(400,"El almacén no coincide con la auditoría")
         warehouse_id = audit.warehouse_id
     if warehouse_id is None or not db.get(models.Warehouse,warehouse_id): raise HTTPException(404,"Almacén no encontrado")
     if finding_id and not db.get(models.AuditFinding,finding_id): raise HTTPException(404,"Hallazgo no encontrado")
-    safe=PureWindowsPath(file.filename or "evidence").name
-    if not safe.lower().endswith(('.jpg','.jpeg','.png','.webp','.pdf','.doc','.docx','.xlsx')):
-        raise HTTPException(400,'Formato de evidencia no permitido')
-    contents=file.file.read(10 * 1024 * 1024 + 1)
-    if len(contents)>10 * 1024 * 1024: raise HTTPException(413,'El archivo supera el límite de 10 MB')
-    if not contents: raise HTTPException(400,'El archivo está vacío')
-    dest= AUDIT_UPLOADS / f"{__import__('uuid').uuid4().hex}_{safe}"
-    with dest.open("wb") as out: out.write(contents)
-    r=models.AuditEvidence(warehouse_id=warehouse_id,finding_id=finding_id,
-        audit_id=audit.id if audit else None,audit_line_id=line.id if line else None,
-        filename=safe,stored_path=dest.name,note=note)
-    db.add(r)
-    if audit:
-        db.add(models.AuditLog(audit_id=audit.id,audit_line_id=line.id if line else None,
-            actor=audit.responsible,action="ADJUNTAR_EVIDENCIA",details=f"Evidencia adjunta: {safe}"))
+    photo = None
+    if catalog_photo is not None:
+        photo = add_product_photo(db, line.product_id, catalog_photo, note)
+        db.add(models.AuditLog(audit_id=audit.id, audit_line_id=line.id, actor=audit.responsible,
+                              action="AGREGAR_FOTO_CATALOGO", details=f"Foto de catálogo guardada para {line.snapshot_code}"))
+    dest = evidence = None
     try:
+        if file is not None:
+            safe = PureWindowsPath(file.filename or "evidence").name
+            if not safe.lower().endswith(('.jpg','.jpeg','.png','.webp','.pdf','.doc','.docx','.xlsx')):
+                raise HTTPException(400, 'Formato de evidencia no permitido')
+            contents = file.file.read(10 * 1024 * 1024 + 1)
+            if len(contents) > 10 * 1024 * 1024:
+                raise HTTPException(413, 'El archivo supera el límite de 10 MB')
+            if not contents:
+                raise HTTPException(400, 'El archivo está vacío')
+            dest = AUDIT_UPLOADS / f"{uuid.uuid4().hex}_{safe}"
+            dest.write_bytes(contents)
+            evidence = models.AuditEvidence(warehouse_id=warehouse_id, finding_id=finding_id,
+                audit_id=audit.id if audit else None, audit_line_id=line.id if line else None,
+                filename=safe, stored_path=dest.name, note=note)
+            db.add(evidence)
+            if audit:
+                db.add(models.AuditLog(audit_id=audit.id, audit_line_id=line.id if line else None,
+                    actor=audit.responsible, action="ADJUNTAR_EVIDENCIA", details=f"Evidencia adjunta: {safe}"))
         db.commit()
     except Exception:
         db.rollback()
-        dest.unlink(missing_ok=True)
+        if dest is not None:
+            dest.unlink(missing_ok=True)
         raise
-    db.refresh(r)
-    return {"id":r.id}
+    return {"id": evidence.id if evidence else None, "catalog_photo_id": photo.id if photo else None}
 
 @app.get("/api/audit-evidence/{eid}/file")
 def download_evidence(eid:int,db:Session=Depends(get_db)):

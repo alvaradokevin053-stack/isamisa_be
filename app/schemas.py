@@ -1,5 +1,5 @@
-from pydantic import BaseModel, Field, ConfigDict
-from typing import Optional
+from pydantic import BaseModel, Field, ConfigDict, field_validator
+from typing import Literal, Optional
 from datetime import datetime
 
 class WarehouseIn(BaseModel):
@@ -39,6 +39,35 @@ class ProductOut(ProductIn):
     id: int
     active: int
     model_config = ConfigDict(from_attributes=True)
+
+
+class AuditProductIn(BaseModel):
+    code: str = Field(min_length=1, max_length=60)
+    description: str = Field(min_length=1, max_length=250)
+    family: str = Field(default="", max_length=100)
+    unit: str = Field(default="UND", min_length=1, max_length=20)
+    unit_cost: float | None = Field(default=None, allow_inf_nan=False)
+    currency: Literal["PEN", "USD", "EUR"] = "PEN"
+
+    @field_validator("code", "description", "family", "unit", mode="before")
+    @classmethod
+    def strip_text(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+
+class StockLineIn(BaseModel):
+    product_id: int = Field(gt=0)
+    unit: str = Field(min_length=1, max_length=20)
+    quantity: float = Field(allow_inf_nan=False)
+    unit_cost: float = Field(allow_inf_nan=False)
+    currency: Literal["PEN", "USD", "EUR"]
+    location: str = Field(default="", max_length=80)
+    lot: str = Field(default="", max_length=80)
+
+
+class StockBaseDeletionIn(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=500)
+    current_ids: list[int] | None = Field(default=None, max_length=500)
 
 class AuditIn(BaseModel):
     number: str = ""
