@@ -334,6 +334,89 @@ def test_api_requires_login_and_logout_revokes_the_session():
         assert anonymous.get("/api/dashboard").status_code == 401
 
 
+def test_login_records_last_access_and_sessions_can_be_closed(client):
+    me = client.get("/api/auth/me").json()
+    assert me["last_login_at"] is not None and me["created_at"] is not None
+
+    with TestClient(app) as phone:
+        assert phone.post("/api/auth/login", json={"username": "TESTADMIN", "password": "TestAdmin2026"},
+                          headers={"User-Agent": "Mozilla/5.0 (Linux; Android 14) Chrome/131.0 Mobile"}).status_code == 200
+        sessions = client.get("/api/auth/sessions").json()
+        assert len(sessions) == 2
+        current = [item for item in sessions if item["current"]]
+        other = [item for item in sessions if not item["current"]]
+        assert len(current) == 1 and len(other) == 1
+        assert "Android" in other[0]["user_agent"]
+
+        assert client.delete(f"/api/auth/sessions/{current[0]['id']}").status_code == 409
+        assert client.delete(f"/api/auth/sessions/{other[0]['id']}").status_code == 204
+        assert phone.get("/api/auth/me").status_code == 401
+        assert client.delete(f"/api/auth/sessions/{other[0]['id']}").status_code == 404
+
+        assert phone.post("/api/auth/login", json={"username": "TESTADMIN", "password": "TestAdmin2026"}).status_code == 200
+        closed = client.post("/api/auth/sessions/close-others")
+        assert closed.status_code == 200 and closed.json() == {"closed": 1}
+        assert phone.get("/api/auth/me").status_code == 401
+        assert client.get("/api/auth/me").status_code == 200
+        assert [item["current"] for item in client.get("/api/auth/sessions").json()] == [True]
+
+
+def test_users_update_their_own_profile(client):
+    updated = client.put("/api/auth/profile", json={"display_name": "  Ana Torres  ", "job_title": " Jefa de almacén "})
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["display_name"] == "Ana Torres"
+    assert updated.json()["job_title"] == "Jefa de almacén"
+    assert updated.json()["role"] == "ADMIN"
+    assert client.get("/api/auth/me").json()["display_name"] == "Ana Torres"
+    assert client.put("/api/auth/profile", json={"display_name": "   ", "job_title": ""}).status_code == 422
+    assert client.put("/api/auth/profile", json={"display_name": "", "job_title": ""}).status_code == 422
+    assert client.get("/api/auth/unknown").status_code == 404
+
+
+def test_admin_sees_open_sessions_and_can_close_them(client):
+    created = client.post("/api/users", json={
+        "username": "conteo", "display_name": "Operador Conteo", "role": "USUARIO",
+        "password": "Temporal2026", "permissions": ["audits"],
+    })
+    assert created.status_code == 201, created.text
+    user_id = created.json()["id"]
+    with TestClient(app) as operator:
+        assert operator.post("/api/auth/login", json={"username": "CONTEO", "password": "Temporal2026"}).status_code == 200
+        assert operator.post("/api/auth/password", json={"new_password": "NuevaClave2026"}).status_code == 200
+        listed = {user["username"]: user for user in client.get("/api/users").json()}
+        assert listed["CONTEO"]["active_sessions"] == 1
+        assert listed["CONTEO"]["last_login_at"] is not None
+        assert listed["TESTADMIN"]["active_sessions"] == 1
+
+        assert operator.post(f"/api/users/{user_id}/sessions/close").status_code == 403
+        assert operator.put("/api/auth/profile", json={"display_name": "Operador", "job_title": ""}).status_code == 200
+        admin_id = listed["TESTADMIN"]["id"]
+        assert client.post(f"/api/users/{admin_id}/sessions/close").status_code == 409
+        assert client.post("/api/users/99999/sessions/close").status_code == 404
+        closed = client.post(f"/api/users/{user_id}/sessions/close")
+        assert closed.status_code == 200 and closed.json() == {"closed": 1}
+        assert operator.get("/api/auth/me").status_code == 401
+        assert {user["username"]: user for user in client.get("/api/users").json()}["CONTEO"]["active_sessions"] == 0
+
+
+def test_account_activity_columns_migrate_existing_databases(monkeypatch, tmp_path):
+    legacy_engine = create_engine(f"sqlite:///{tmp_path / 'legacy-activity.db'}")
+    try:
+        with legacy_engine.begin() as conn:
+            conn.exec_driver_sql("CREATE TABLE users (id INTEGER PRIMARY KEY, active BOOLEAN NOT NULL)")
+            conn.exec_driver_sql("CREATE TABLE user_sessions (id INTEGER PRIMARY KEY, user_id INTEGER)")
+            conn.exec_driver_sql("INSERT INTO users (id, active) VALUES (1, 1)")
+            conn.exec_driver_sql("INSERT INTO user_sessions (id, user_id) VALUES (5, 1)")
+        monkeypatch.setattr(api_module, "engine", legacy_engine)
+        api_module.ensure_account_activity_columns()
+        api_module.ensure_account_activity_columns()
+        with legacy_engine.connect() as conn:
+            assert conn.exec_driver_sql("SELECT id, last_login_at FROM users").all() == [(1, None)]
+            assert conn.exec_driver_sql("SELECT id, user_agent FROM user_sessions").all() == [(5, "")]
+    finally:
+        legacy_engine.dispose()
+
+
 def test_module_permissions_and_forced_password_change(client):
     created = client.post("/api/users", json={
         "username": "etiquetas",

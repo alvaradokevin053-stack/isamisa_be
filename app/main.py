@@ -38,8 +38,15 @@ def ensure_user_deletion_column():
     ensure_compatibility_columns("users", {"deleted_at": "DATETIME"})
 
 
+def ensure_account_activity_columns():
+    # Último ingreso de cada cuenta y navegador de cada sesión, para Configuración.
+    ensure_compatibility_columns("users", {"last_login_at": "DATETIME"})
+    ensure_compatibility_columns("user_sessions", {"user_agent": "VARCHAR(255) DEFAULT ''"})
+
+
 Base.metadata.create_all(bind=engine)
 ensure_user_deletion_column()
+ensure_account_activity_columns()
 ensure_compatibility_columns("stock_imports", {
     "is_current": "BOOLEAN", "deleted_at": "DATETIME", "deleted_by": "VARCHAR(40)",
 })
@@ -120,6 +127,8 @@ def public_user(user: models.User) -> dict:
         "active": user.active,
         "must_change_password": user.must_change_password,
         "permissions": list(MODULES) if user.role == "ADMIN" else serialize_permissions(user.permissions_json),
+        "created_at": user.created_at,
+        "last_login_at": user.last_login_at,
     }
 
 
@@ -226,7 +235,8 @@ async def authenticate_api_request(request: Request, call_next):
             if user.role != "ADMIN":
                 return JSONResponse(status_code=403, content={"detail": "Solo un administrador puede gestionar usuarios."})
         elif path.startswith("/api/auth/"):
-            if path not in ("/api/auth/me", "/api/auth/logout", "/api/auth/password"):
+            if path not in ("/api/auth/me", "/api/auth/logout", "/api/auth/password", "/api/auth/profile") \
+                    and path != "/api/auth/sessions" and not path.startswith("/api/auth/sessions/"):
                 return JSONResponse(status_code=404, content={"detail": "Ruta no encontrada."})
         else:
             permitted = required_modules(path, request.method)
@@ -292,7 +302,7 @@ def normalized_permissions(permissions: list[str], role: str) -> list[str]:
 
 
 @app.post("/api/auth/login")
-def login(payload: schemas.LoginIn, response: Response, db: Session = Depends(get_db)):
+def login(payload: schemas.LoginIn, request: Request, response: Response, db: Session = Depends(get_db)):
     username = payload.username.strip().upper()
     user = db.scalar(select(models.User).where(models.User.username == username))
     if not user or not user.active or user.deleted_at is not None or not verify_password(payload.password, user.password_hash):
@@ -305,12 +315,15 @@ def login(payload: schemas.LoginIn, response: Response, db: Session = Depends(ge
         raise HTTPException(401, "Usuario o contraseña incorrectos.")
 
     token = secrets.token_urlsafe(32)
-    expires_at = datetime.now(timezone.utc) + timedelta(hours=SESSION_HOURS)
+    now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(hours=SESSION_HOURS)
     db.add(models.UserSession(
         user_id=user.id,
         token_hash=hash_session_token(token),
         expires_at=expires_at,
+        user_agent=(request.headers.get("user-agent") or "")[:255],
     ))
+    user.last_login_at = now
     db.commit()
     response.set_cookie(
         SESSION_COOKIE,
@@ -366,12 +379,90 @@ def change_password(
     return public_user(user)
 
 
+@app.put("/api/auth/profile")
+def update_profile(
+    payload: schemas.ProfileUpdateIn,
+    db: Session = Depends(get_db),
+    authenticated_user: models.User = Depends(require_current_user),
+):
+    display_name = payload.display_name.strip()
+    if not display_name:
+        raise HTTPException(422, "Ingresa tu nombre completo.")
+    begin_sqlite_write(db)
+    user = db.get(models.User, authenticated_user.id, with_for_update=True)
+    if not user or not user.active or user.deleted_at is not None:
+        raise HTTPException(401, "La sesión ya no es válida.")
+    user.display_name = display_name
+    user.job_title = payload.job_title.strip()
+    db.commit()
+    db.refresh(user)
+    return public_user(user)
+
+
+def live_sessions(user_id: int):
+    return select(models.UserSession).where(
+        models.UserSession.user_id == user_id,
+        models.UserSession.expires_at > datetime.now(timezone.utc),
+    )
+
+
+@app.get("/api/auth/sessions")
+def list_my_sessions(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: models.User = Depends(require_current_user),
+):
+    sessions = db.scalars(live_sessions(user.id).order_by(models.UserSession.created_at.desc())).all()
+    return [{
+        "id": session.id,
+        "created_at": session.created_at,
+        "expires_at": session.expires_at,
+        "user_agent": session.user_agent or "",
+        "current": session.id == request.state.session_id,
+    } for session in sessions]
+
+
+@app.delete("/api/auth/sessions/{session_id}", status_code=204)
+def close_my_session(
+    session_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: models.User = Depends(require_current_user),
+):
+    if session_id == request.state.session_id:
+        raise HTTPException(409, "Para cerrar esta sesión usa «Cerrar sesión».")
+    closed = db.execute(delete(models.UserSession).where(
+        models.UserSession.id == session_id,
+        models.UserSession.user_id == user.id,
+    )).rowcount
+    if not closed:
+        raise HTTPException(404, "La sesión ya no está activa.")
+    db.commit()
+
+
+@app.post("/api/auth/sessions/close-others")
+def close_my_other_sessions(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: models.User = Depends(require_current_user),
+):
+    closed = db.execute(delete(models.UserSession).where(
+        models.UserSession.user_id == user.id,
+        models.UserSession.id != request.state.session_id,
+    )).rowcount
+    db.commit()
+    return {"closed": closed}
+
+
 @app.get("/api/users")
 def list_users(db: Session = Depends(get_db), _admin: models.User = Depends(require_admin)):
     users = db.scalars(select(models.User).where(
         models.User.deleted_at.is_(None),
     ).order_by(models.User.display_name)).all()
-    return [public_user(user) for user in users]
+    open_sessions = dict(db.execute(select(models.UserSession.user_id, func.count()).where(
+        models.UserSession.expires_at > datetime.now(timezone.utc),
+    ).group_by(models.UserSession.user_id)).all())
+    return [{**public_user(user), "active_sessions": open_sessions.get(user.id, 0)} for user in users]
 
 
 @app.post("/api/users", status_code=201)
@@ -439,6 +530,22 @@ def delete_user(
         db.commit()
 
 
+@app.post("/api/users/{user_id}/sessions/close")
+def close_user_sessions(
+    user_id: int,
+    db: Session = Depends(get_db),
+    admin: models.User = Depends(require_admin),
+):
+    if admin.id == user_id:
+        raise HTTPException(409, "Para tus propias sesiones usa la sección «Seguridad».")
+    user = lock_managed_user(db, admin.id, user_id)
+    if not user or user.deleted_at is not None:
+        raise HTTPException(404, "Usuario no encontrado.")
+    closed = db.execute(delete(models.UserSession).where(models.UserSession.user_id == user.id)).rowcount
+    db.commit()
+    return {"closed": closed}
+
+
 @app.post("/api/users/{user_id}/reset-password")
 def reset_user_password(
     user_id: int,
@@ -465,6 +572,7 @@ def health():
         return {
             "status": "ok",
             "application": "G.I. ISAMISA",
+            "version": app.version,
             "database": engine.dialect.name,
         }
     except Exception as ex:

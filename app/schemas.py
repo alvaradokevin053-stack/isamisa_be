@@ -228,5 +228,10 @@ class UserUpdateIn(BaseModel):
     permissions: list[str] = Field(default_factory=list)
 
 
+class ProfileUpdateIn(BaseModel):
+    display_name: str = Field(min_length=1, max_length=120)
+    job_title: str = Field(default="", max_length=80)
+
+
 class AdminPasswordResetIn(BaseModel):
     new_password: str = Field(min_length=8, max_length=128)
