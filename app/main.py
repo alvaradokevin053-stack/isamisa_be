@@ -772,6 +772,19 @@ def create_audit(payload: schemas.AuditIn, db: Session = Depends(get_db),
     stock_lines = available_stock_lines(db, last_import.id) if last_import and payload.audit_type == "GENERAL" else []
     if payload.audit_type == "GENERAL" and not stock_lines:
         raise HTTPException(409, "La base de stock vigente está vacía. Agrega SKUs antes de crear la auditoría.")
+    grouped = defaultdict(lambda: {"quantity": 0.0, "line": None})
+    for stock_line in stock_lines:
+        key = stock_line.code.strip()
+        if not key:
+            continue
+        grouped[key]["quantity"] += stock_line.quantity
+        grouped[key]["line"] = stock_line
+    # Solo se cuentan los SKU con stock en sistema. Los de stock 0 se omiten: si aparecen
+    # físicamente, se agregan durante el conteo y quedan como sobrante.
+    with_stock = {code for code, aggregate in grouped.items() if has_stock(aggregate["quantity"])}
+    if payload.audit_type == "GENERAL" and not with_stock:
+        raise HTTPException(409, "La base de stock vigente no tiene SKUs con stock. "
+                                 "Los SKUs con stock 0 no se incluyen en la toma.")
     item = models.Audit(**payload.model_dump(exclude={"number"}), number=f"PENDING-{uuid.uuid4().hex}")
     db.add(item)
     try:
@@ -779,15 +792,9 @@ def create_audit(payload: schemas.AuditIn, db: Session = Depends(get_db),
         item.number = f"AUD-{item.created_at.year}-{item.id:06d}"
         item.snapshot_at = last_import.imported_at if last_import else models.utcnow()
         if last_import and item.audit_type == "GENERAL":
-            grouped = defaultdict(lambda: {"quantity": 0.0, "line": None})
-            for stock_line in stock_lines:
-                key = stock_line.code.strip()
-                if not key:
-                    continue
-                grouped[key]["quantity"] += stock_line.quantity
-                grouped[key]["line"] = stock_line
             for code, aggregate in grouped.items():
                 stock_line = aggregate["line"]
+                # El SKU queda en el maestro aunque no tenga stock, para poder agregarlo si aparece.
                 product = db.scalar(select(models.Product).where(models.Product.code == code))
                 if product is None:
                     product = models.Product(code=code, description=stock_line.description,
@@ -795,6 +802,8 @@ def create_audit(payload: schemas.AuditIn, db: Session = Depends(get_db),
                         unit_cost=stock_line.unit_cost, currency=stock_line.currency)
                     db.add(product)
                     db.flush()
+                if code not in with_stock:
+                    continue
                 db.add(models.AuditLine(audit_id=item.id, product_id=product.id,
                     system_qty=aggregate["quantity"], snapshot_code=code,
                     snapshot_description=stock_line.description,
@@ -803,7 +812,11 @@ def create_audit(payload: schemas.AuditIn, db: Session = Depends(get_db),
                     location_code=stock_line.location_code or "",
                     lot=stock_line.lot or "",
                 ))
-        base_detail = f"Base automática: carga #{last_import.id}" if last_import and item.audit_type == "GENERAL" else "Auditoría sin base automática"
+        base_detail = "Auditoría sin base automática"
+        if last_import and item.audit_type == "GENERAL":
+            skipped = len(grouped) - len(with_stock)
+            base_detail = (f"Base automática: carga #{last_import.id}; {len(with_stock)} SKU con stock"
+                           + (f"; {skipped} SKU con stock 0 omitidos" if skipped else ""))
         db.add(models.AuditLog(audit_id=item.id, action="CREAR_AUDITORIA",
             actor=user.username, details=f"{base_detail}; tipo {item.audit_type}; corte {item.snapshot_at.isoformat()}"))
         db.commit()
@@ -855,6 +868,17 @@ def lock_counting_audit(audit_id: int, db: Session):
     return lock_audit(audit_id, db, ("EN_PROCESO",), "La auditoría no está abierta para conteo.")
 
 
+def has_stock(quantity) -> bool:
+    return abs(float(quantity or 0)) > 1e-9
+
+
+def automatic_reason(physical_qty, system_qty) -> str:
+    if physical_qty is None:
+        return ""
+    difference = float(physical_qty) - float(system_qty)
+    return "FALTANTE" if difference < 0 else "SOBRANTE" if difference > 0 else ""
+
+
 def append_count_line(db, audit, product, payload, system_qty, actor, *, action="AGREGAR_PRODUCTO"):
     row = models.AuditLine(audit_id=audit.id, product_id=product.id, system_qty=system_qty,
         snapshot_code=product.code, snapshot_description=product.description,
@@ -862,11 +886,16 @@ def append_count_line(db, audit, product, payload, system_qty, actor, *, action=
         snapshot_unit_cost=product.unit_cost, snapshot_currency=product.currency,
         physical_qty=payload.physical_qty,
         location_code=payload.location_code, lot=payload.lot,
-        reason=payload.reason, notes=payload.notes)
+        reason=payload.reason or automatic_reason(payload.physical_qty, system_qty), notes=payload.notes)
     db.add(row)
     db.flush()
+    detail = f"Producto {product.code} agregado a la auditoría"
+    if not has_stock(system_qty):
+        detail += " sin stock en sistema"
+    if row.physical_qty is not None:
+        detail += f"; conteo físico {row.physical_qty:g}"
     db.add(models.AuditLog(audit_id=audit.id, audit_line_id=row.id, actor=actor,
-        action=action, details=f"Producto {product.code} agregado a la auditoría"))
+        action=action, details=detail))
     if row.physical_qty is not None:
         record_initial_count(db, audit, row.id, row.physical_qty, actor)
     return row
@@ -906,14 +935,16 @@ def register_audit_product(audit_id: int, payload: schemas.AuditProductIn, db: S
     duplicate_message = "El SKU ya está registrado en el maestro de productos."
     if db.scalar(select(models.Product.id).where(func.lower(models.Product.code) == payload.code.lower()).limit(1)):
         raise HTTPException(409, duplicate_message)
-    product = models.Product(**payload.model_dump(exclude={"unit_cost"}), unit_cost=payload.unit_cost or 0)
+    count_fields = {"physical_qty", "location_code", "lot", "notes"}
+    product = models.Product(**payload.model_dump(exclude={"unit_cost", *count_fields}), unit_cost=payload.unit_cost or 0)
     db.add(product)
     try:
         db.flush()
     except IntegrityError as exc:
         db.rollback()
         raise HTTPException(409, duplicate_message) from exc
-    row = append_count_line(db, audit, product, schemas.AuditLineIn(product_id=product.id), 0,
+    row = append_count_line(db, audit, product,
+                            schemas.AuditLineIn(product_id=product.id, **payload.model_dump(include=count_fields)), 0,
                             user.username, action="REGISTRAR_PRODUCTO")
     row.snapshot_unit_cost = payload.unit_cost
     db.commit()
@@ -975,6 +1006,7 @@ def import_audit_base(audit_id: int, file: UploadFile = File(...), db: Session =
             try:
                 qty=float(qty)
                 if not math.isfinite(qty): raise ValueError('Cantidad inválida')
+                if not has_stock(qty): skipped+=1; continue  # Solo se cuentan los SKU con stock.
                 product=db.scalar(select(models.Product).where(models.Product.code==code))
                 desc=str((row[idx['description']] if idx['description'] is not None else None) or (product.description if product else '')).strip()
                 if not product and not desc: skipped+=1; continue

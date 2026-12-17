@@ -173,6 +173,64 @@ def test_evidence_download_resolves_a_legacy_windows_path(client, monkeypatch, t
     assert download.content == b"test attachment"
 
 
+def test_general_audit_skips_zero_stock_skus_and_counts_them_when_found(client):
+    warehouse = client.post('/api/warehouses', json={'name': 'Central', 'code': ''}).json()
+    headers = ['Codigo', 'Familia', 'Descripcion', 'Unidad', 'Cantidad', 'Moneda', 'Costo']
+    assert client.post(f"/api/stock-imports?warehouse_id={warehouse['id']}", files={
+        'file': excel(headers, [['A-1', 'F', 'Con stock', 'UND', 5, 'PEN', 10],
+                                ['Z-0', 'F', 'Sin stock', 'UND', 0, 'PEN', 4],
+                                ['N-1', 'F', 'Stock negativo', 'UND', -2, 'PEN', 3]])}).status_code == 200
+    audit = client.post('/api/audits', json={
+        'warehouse_id': warehouse['id'], 'period': '2026-12', 'responsible': 'Kevin'}).json()
+
+    lines = client.get(f"/api/audits/{audit['id']}/lines").json()
+    assert sorted(line['snapshot_code'] for line in lines) == ['A-1', 'N-1']
+    created = client.get(f"/api/audits/{audit['id']}/history").json()
+    assert any('1 SKU con stock 0 omitidos' in event['details'] for event in created)
+
+    # El SKU sin stock sigue en el maestro y se agrega al encontrarlo físicamente.
+    zero = next(product for product in client.get('/api/products').json() if product['code'] == 'Z-0')
+    added = client.post(f"/api/audits/{audit['id']}/lines", json={
+        'product_id': zero['id'], 'physical_qty': 3, 'location_code': 'R-2', 'notes': 'Encontrado en pasillo'})
+    assert added.status_code == 201, added.text
+    assert added.json()['system_qty'] == 0
+    assert added.json()['physical_qty'] == 3
+    assert added.json()['difference'] == 3
+    assert added.json()['reason'] == 'SOBRANTE'
+    assert client.post(f"/api/audits/{audit['id']}/lines", json={'product_id': zero['id']}).status_code == 409
+    history = client.get(f"/api/audits/{audit['id']}/history").json()
+    assert any('Z-0 agregado a la auditoría sin stock en sistema; conteo físico 3' in event['details'] for event in history)
+
+
+def test_general_audit_requires_skus_with_stock(client):
+    warehouse = client.post('/api/warehouses', json={'name': 'Central', 'code': ''}).json()
+    headers = ['Codigo', 'Familia', 'Descripcion', 'Unidad', 'Cantidad', 'Moneda', 'Costo']
+    assert client.post(f"/api/stock-imports?warehouse_id={warehouse['id']}", files={
+        'file': excel(headers, [['Z-0', 'F', 'Sin stock', 'UND', 0, 'PEN', 4]])}).status_code == 200
+    response = client.post('/api/audits', json={
+        'warehouse_id': warehouse['id'], 'period': '2026-12', 'responsible': 'Kevin'})
+    assert response.status_code == 409
+    assert 'stock 0' in response.json()['detail']
+    assert client.get('/api/audits').json() == []
+
+
+def test_registered_product_can_include_its_physical_count(client):
+    warehouse = client.post('/api/warehouses', json={'name': 'Central'}).json()
+    audit = client.post('/api/audits', json={
+        'warehouse_id': warehouse['id'], 'period': '2026-12', 'audit_type': 'SELECTIVA'}).json()
+    line = client.post(f"/api/audits/{audit['id']}/products", json={
+        'code': 'NUEVO-1', 'description': 'Producto nuevo', 'physical_qty': 4, 'lot': 'L-9'})
+    assert line.status_code == 201, line.text
+    assert line.json()['system_qty'] == 0
+    assert line.json()['physical_qty'] == 4
+    assert line.json()['lot'] == 'L-9'
+    assert line.json()['reason'] == 'SOBRANTE'
+    product = next(item for item in client.get('/api/products').json() if item['code'] == 'NUEVO-1')
+    assert product['description'] == 'Producto nuevo'
+    assert client.post(f"/api/audits/{audit['id']}/products", json={
+        'code': 'NUEVO-2', 'description': 'Otro', 'physical_qty': -1}).status_code == 422
+
+
 def test_count_evidence_requires_and_preserves_observation(client, monkeypatch, tmp_path):
     monkeypatch.setattr(api_module, "AUDIT_UPLOADS", tmp_path)
     warehouse = client.post('/api/warehouses', json={'name': 'Central'}).json()

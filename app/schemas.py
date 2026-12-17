@@ -48,6 +48,11 @@ class AuditProductIn(BaseModel):
     unit: str = Field(default="UND", min_length=1, max_length=20)
     unit_cost: float | None = Field(default=None, allow_inf_nan=False)
     currency: Literal["PEN", "USD", "EUR"] = "PEN"
+    # Conteo opcional registrado junto con el producto encontrado físicamente.
+    physical_qty: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    location_code: str = Field(default="", max_length=80)
+    lot: str = Field(default="", max_length=80)
+    notes: str = Field(default="", max_length=2000)
 
     @field_validator("code", "description", "family", "unit", mode="before")
     @classmethod

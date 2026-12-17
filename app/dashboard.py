@@ -161,6 +161,8 @@ def current_stock(db, warehouse_id, subwarehouse_id, family, sku, category):
     for warehouse, sub, code, stock_family, unit, currency, qty, cost, group in db.execute(query):
         if (group or "").strip().upper() in NON_INVENTORY or (unit or "").strip().upper() in NON_INVENTORY:
             continue
+        if abs(float(qty or 0)) <= 1e-9:
+            continue  # Un SKU con stock 0 no forma parte del inventario a contar.
         if not category or category == (group or "Sin categoría"):
             families.add(stock_family or "Sin familia")
         if not family or family == (stock_family or "Sin familia"):
