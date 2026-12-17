@@ -154,6 +154,48 @@ class AuditCountBatch(BaseModel):
     lines: list[AuditCountItem] = Field(default_factory=list)
 
 
+class AuditFindingIn(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    warehouse_id: int
+    audit_id: Optional[int] = None
+    evaluation_id: Optional[int] = None
+    period: str = Field(default="", max_length=7)
+    title: str = Field(min_length=1, max_length=200)
+    description: str = ""
+    severity: str = Field(default="MEDIA", min_length=1, max_length=30)
+    status: str = Field(default="ABIERTO", min_length=1, max_length=30)
+    owner: str = Field(default="", max_length=120)
+    due_date: str = Field(default="", max_length=20)
+
+
+class AuditFindingUpdate(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    title: Optional[str] = Field(default=None, min_length=1, max_length=200)
+    description: Optional[str] = None
+    severity: Optional[str] = Field(default=None, min_length=1, max_length=30)
+    status: Optional[str] = Field(default=None, min_length=1, max_length=30)
+    owner: Optional[str] = Field(default=None, max_length=120)
+    due_date: Optional[str] = Field(default=None, max_length=20)
+
+
+class AuditActionPlanIn(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    finding_id: int
+    action: str = Field(min_length=1)
+    owner: str = Field(default="", max_length=120)
+    due_date: str = Field(default="", max_length=20)
+    notes: str = ""
+
+
+class AuditActionPlanUpdate(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    status: Optional[str] = Field(default=None, min_length=1, max_length=30)
+    progress: Optional[int] = Field(default=None, ge=0, le=100)
+    owner: Optional[str] = Field(default=None, max_length=120)
+    due_date: Optional[str] = Field(default=None, max_length=20)
+    notes: Optional[str] = None
+
+
 class LoginIn(BaseModel):
     username: str = Field(min_length=1, max_length=40)
     password: str = Field(min_length=1, max_length=128)

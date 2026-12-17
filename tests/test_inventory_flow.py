@@ -51,6 +51,82 @@ def client():
         yield test_client
 
 
+def test_management_dashboard_keeps_history_and_current_stock_separate(client):
+    with SessionLocal() as db:
+        first = models.Warehouse(code="A", name="Almacén A")
+        second = models.Warehouse(code="B", name="Almacén B")
+        product = models.Product(code="P-1", description="Producto 1", family="Familia", category="Accesorios")
+        other = models.Product(code="P-2", description="Producto 2")
+        db.add_all([first, second, product, other])
+        db.flush()
+        sub = models.Subwarehouse(code="A-1", name="Subalmacén A", warehouse_id=first.id)
+        db.add(sub)
+        db.flush()
+        old = models.Audit(number="AUD-1", warehouse_id=first.id, subwarehouse_id=sub.id, period="2026-01",
+                           status="CERRADO", responsible="Auditor A")
+        latest = models.Audit(number="AUD-2", warehouse_id=first.id, subwarehouse_id=sub.id, period="2026-02",
+                              status="CONCILIACION", responsible="Auditor A")
+        another = models.Audit(number="AUD-3", warehouse_id=second.id, period="2026-02",
+                               status="CERRADO", responsible="Auditor B")
+        inactive_base = models.StockImport(warehouse_id=first.id, subwarehouse_id=sub.id, is_current=False)
+        live_base = models.StockImport(warehouse_id=first.id, subwarehouse_id=sub.id, is_current=True)
+        db.add_all([old, latest, another, inactive_base, live_base])
+        db.flush()
+        def line(audit, item, expected, actual, cost=10, currency="PEN"):
+            return models.AuditLine(audit_id=audit.id, product_id=item.id, snapshot_code=item.code, snapshot_family=item.family,
+                                    system_qty=expected, physical_qty=actual, snapshot_unit_cost=cost,
+                                    snapshot_currency=currency)
+        old_item = line(old, product, 10, 10)
+        latest_item = line(latest, product, 10, 6)
+        db.add_all([old_item, latest_item, line(latest, other, 9, None), line(another, product, 3, 3),
+                    line(another, other, 2, 3, 5, "USD"),
+                    models.StockLine(stock_import_id=inactive_base.id, code="P-1", description="Anterior", quantity=500, unit_cost=10),
+                    models.StockLine(stock_import_id=live_base.id, code="P-1", description="Actual", quantity=20, unit_cost=10)])
+        db.flush()
+        db.add(models.AuditLog(audit_id=latest.id, audit_line_id=latest_item.id, action="REGISTRAR_CONTEO_INICIAL", details="10"))
+        first_id, sub_id, latest_id = first.id, sub.id, latest.id
+        db.commit()
+
+    response = client.get("/api/dashboard/management")
+    assert response.status_code == 200, response.text
+    report = response.json()
+    assert report["current"]["planned"] == 4
+    assert report["current"]["counted"] == 3
+    assert report["current"]["eri"] == 33.33
+    assert report["current"]["audited_skus"] == 2
+    assert report["current"]["initial_eri"] is None
+    assert report["stock"]["money"] == [{"currency": "PEN", "value": 200}]
+    assert len(report["history"]) == 3
+    pen, usd = report["current"]["money"]
+    assert (pen["system"], pen["physical"], pen["shortage"], pen["surplus"], pen["absolute"], pen["net"]) == (130, 90, 40, 0, 40, -40)
+    assert pen["coverage"] == 59.09
+    assert (usd["shortage"], usd["surplus"], usd["absolute"], usd["net"]) == (0, 5, 5, 5)
+
+    response = client.get("/api/dashboard/management", params={"warehouse_id": first_id, "subwarehouse_id": sub_id, "audit_id": latest_id, "sku": "p-1"})
+    assert response.status_code == 200, response.text
+    scoped = response.json()
+    assert scoped["current"]["eri"] == 0
+    assert scoped["current"]["initial_eri"] == 100
+    assert scoped["previous"]["eri"] == 100
+    assert scoped["current"]["counted"] == 1
+    assert scoped["history"][0]["id"] == latest_id
+    assert len(scoped["history"]) == 1
+    assert not scoped["products"]
+
+
+def test_dashboard_management_uses_dashboard_permission(client):
+    assert TestClient(app).get("/api/dashboard/management").status_code == 401
+    with SessionLocal() as db:
+        db.add_all(models.User(username=role.upper(), display_name=role, role="OPERADOR",
+                              password_hash=hash_password("Dashboard2026!"), active=True, must_change_password=False,
+                              permissions_json=json.dumps([role])) for role in ["dashboard", "reports"])
+        db.commit()
+    for module, expected in [("dashboard", 200), ("reports", 403)]:
+        with TestClient(app) as viewer:
+            assert viewer.post("/api/auth/login", json={"username": module.upper(), "password": "Dashboard2026!"}).status_code == 200
+            assert viewer.get("/api/dashboard/management").status_code == expected
+
+
 def test_production_admin_requires_a_configured_password(monkeypatch):
     monkeypatch.setattr(api_module.settings, "production", True)
     monkeypatch.setattr(api_module.settings, "initial_admin_password", None)
@@ -1103,3 +1179,207 @@ def test_subwarehouse_audit_does_not_use_parent_stock(client):
     lines = client.get(f"/api/audits/{audit['id']}/lines").json()
     assert len(lines) == 1
     assert lines[0]['snapshot_code'] == 'SUB'
+
+
+def test_audit_dashboard_names_subwarehouses_with_counted_lines(client):
+    warehouse = client.post('/api/warehouses', json={'name': 'Central', 'code': ''}).json()
+    sub = client.post('/api/subwarehouses', json={'warehouse_id': warehouse['id'], 'name': 'Anexo Norte'}).json()
+    headers = ['Codigo', 'Familia', 'Descripcion', 'Unidad', 'Cantidad', 'Moneda', 'Costo']
+    imported = client.post(f"/api/stock-imports?warehouse_id={warehouse['id']}&subwarehouse_id={sub['id']}", files={
+        'file': excel(headers, [['SUB-1', 'A', 'Producto anexo', 'UND', 4, 'PEN', 2]])})
+    assert imported.status_code == 200, imported.text
+    audit = client.post('/api/audits', json={
+        'warehouse_id': warehouse['id'], 'subwarehouse_id': sub['id'], 'period': '2026-12'
+    }).json()
+    line = client.get(f"/api/audits/{audit['id']}/lines").json()[0]
+    assert client.put(f"/api/audit-lines/{line['id']}", json={'physical_qty': 4}).status_code == 200
+
+    response = client.get('/api/audits/dashboard', params={'warehouse_id': warehouse['id']})
+
+    assert response.status_code == 200, response.text
+    assert response.json()['by_subwarehouse'] == [{
+        'subwarehouse_id': sub['id'], 'subwarehouse_name': 'Anexo Norte', 'counted': 1, 'exact': 1, 'eri': 100,
+    }]
+
+
+def test_findings_and_action_plans_reject_invalid_data(client):
+    warehouse = client.post('/api/warehouses', json={'name': 'Central', 'code': ''}).json()
+    finding = {'warehouse_id': warehouse['id'], 'title': 'Productos sin rotular', 'severity': 'ALTA'}
+    assert client.post('/api/audit-findings', json={'warehouse_id': warehouse['id']}).status_code == 422
+    assert client.post('/api/audit-findings', json={**finding, 'title': '   '}).status_code == 422
+    assert client.post('/api/audit-findings', json={**finding, 'audit_id': 999}).status_code == 404
+    assert client.post('/api/audit-findings', json={**finding, 'evaluation_id': 999}).status_code == 404
+    created = client.post('/api/audit-findings', json=finding)
+    assert created.status_code == 201, created.text
+    assert created.json()['status'] == 'ABIERTO'
+    finding_url = f"/api/audit-findings/{created.json()['id']}"
+
+    assert client.patch(finding_url, json={'title': ''}).status_code == 422
+    assert client.patch(finding_url, json={'status': 'CERRADO', 'title': None}).status_code == 200
+    saved = client.get('/api/audit-findings').json()[0]
+    assert (saved['title'], saved['severity'], saved['status']) == ('Productos sin rotular', 'ALTA', 'CERRADO')
+
+    assert client.post('/api/audit-action-plans', json={'finding_id': 999, 'action': 'Rotular'}).status_code == 404
+    assert client.post('/api/audit-action-plans', json={'finding_id': created.json()['id']}).status_code == 422
+    plan = client.post('/api/audit-action-plans', json={'finding_id': created.json()['id'], 'action': 'Rotular el pasillo 3'})
+    assert plan.status_code == 201, plan.text
+    plan_url = f"/api/audit-action-plans/{plan.json()['id']}"
+    assert client.patch(plan_url, json={'progress': 150}).status_code == 422
+    assert client.patch(plan_url, json={'progress': 'mucho'}).status_code == 422
+    assert client.patch(plan_url, json={'progress': 60, 'status': 'EN_CURSO'}).status_code == 200
+    saved_plan = client.get('/api/audit-action-plans').json()[0]
+    assert (saved_plan['action'], saved_plan['progress'], saved_plan['status']) == ('Rotular el pasillo 3', 60, 'EN_CURSO')
+
+
+def test_audit_history_records_the_signed_in_user_at_every_stage(client):
+    warehouse = client.post('/api/warehouses', json={'name': 'Central', 'code': ''}).json()
+    headers = ['Codigo', 'Familia', 'Descripcion', 'Unidad', 'Cantidad', 'Moneda', 'Costo']
+    assert client.post(f"/api/stock-imports?warehouse_id={warehouse['id']}", files={
+        'file': excel(headers, [['A-1', 'A', 'Producto A', 'UND', 5, 'PEN', 10],
+                                ['B-1', 'B', 'Producto B', 'UND', 2, 'PEN', 3]])}).status_code == 200
+    audit = client.post('/api/audits', json={
+        'warehouse_id': warehouse['id'], 'period': '2026-12', 'responsible': 'Responsable asignado'
+    }).json()
+    lines = {line['snapshot_code']: line for line in client.get(f"/api/audits/{audit['id']}/lines").json()}
+    assert client.put(f"/api/audit-lines/{lines['A-1']['id']}", json={'physical_qty': 4}).status_code == 200
+    assert client.post(f"/api/audits/{audit['id']}/complete-count", json={
+        'lines': [{'line_id': lines['B-1']['id'], 'physical_qty': 2}]}).json()['complete'] is True
+    complete_warehouse_evaluation(client, audit)
+    assert client.post(f"/api/audits/{audit['id']}/reconcile").status_code == 200
+    assert client.put(f"/api/audit-lines/{lines['A-1']['id']}/reconciliation", json={
+        'reason': 'ERROR DE REGISTRO'}).status_code == 200
+    assert client.post(f"/api/audits/{audit['id']}/prepare-close").status_code == 200
+    assert client.post(f"/api/audits/{audit['id']}/close").status_code == 200
+
+    history = client.get(f"/api/audits/{audit['id']}/history").json()
+    assert {entry['action'] for entry in history} == {
+        'CREAR_AUDITORIA', 'ACTUALIZAR_CONTEO', 'REGISTRAR_CONTEO_INICIAL', 'GUARDAR_CONTEO',
+        'CONTEO_COMPLETADO', 'EVALUACION_GUARDADA', 'EVALUACION_COMPLETADA', 'CONCILIAR_LINEA',
+        'CONCILIACION_COMPLETADA', 'CIERRE',
+    }
+    assert {entry['actor'] for entry in history} == {'TESTADMIN'}
+    assert client.get('/api/audits').json()[0]['responsible'] == 'Responsable asignado'
+
+
+def test_concurrent_requests_open_and_close_an_audit_only_once(client):
+    warehouse = client.post('/api/warehouses', json={'name': 'Central', 'code': ''}).json()
+    request = {'warehouse_id': warehouse['id'], 'period': '2026-12', 'audit_type': 'SELECTIVA'}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        created = list(pool.map(lambda _: client.post('/api/audits', json=request), range(2)))
+    assert sorted(response.status_code for response in created) == [201, 409]
+    audit = next(response.json() for response in created if response.status_code == 201)
+
+    product = client.post('/api/products', json={'code': 'C-1', 'description': 'Producto C', 'unit_cost': 4}).json()
+    assert client.post(f"/api/audits/{audit['id']}/lines", json={
+        'product_id': product['id'], 'system_qty': 2, 'physical_qty': 2}).status_code == 201
+    assert client.post(f"/api/audits/{audit['id']}/evaluation").status_code == 200
+    complete_warehouse_evaluation(client, audit)
+    assert client.post(f"/api/audits/{audit['id']}/reconcile").status_code == 200
+    assert client.post(f"/api/audits/{audit['id']}/prepare-close").status_code == 200
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        closed = list(pool.map(lambda _: client.post(f"/api/audits/{audit['id']}/close"), range(2)))
+
+    assert sorted(response.status_code for response in closed) == [200, 409]
+    history = client.get(f"/api/audits/{audit['id']}/history").json()
+    assert sum(entry['action'] == 'CIERRE' for entry in history) == 1
+
+
+def test_management_dashboard_splits_deviation_and_reports_last_activity(client):
+    from datetime import datetime, timezone
+
+    with SessionLocal() as db:
+        first = models.Warehouse(code="A", name="Almacén A")
+        second = models.Warehouse(code="B", name="Almacén B")
+        drill = models.Product(code="P-1", description="Taladro", family="Herramientas")
+        gloves = models.Product(code="P-2", description="Guantes de nitrilo", family="Seguridad")
+        tape = models.Product(code="P-3", description="Cinta aislante", family="Eléctricos")
+        db.add_all([first, second, drill, gloves, tape])
+        db.flush()
+        annex = models.Subwarehouse(code="B-1", name="Anexo B", warehouse_id=second.id)
+        db.add(annex)
+        db.flush()
+        old = models.Audit(number="AUD-1", warehouse_id=first.id, period="2026-01", status="CERRADO")
+        latest = models.Audit(number="AUD-2", warehouse_id=first.id, period="2026-02", status="CERRADO")
+        running = models.Audit(number="AUD-3", warehouse_id=second.id, subwarehouse_id=annex.id, period="2026-02",
+                               status="EN_PROCESO")
+        db.add_all([old, latest, running])
+        db.flush()
+
+        def line(audit, item, expected, actual, cost=10, currency="PEN", description=""):
+            return models.AuditLine(audit_id=audit.id, product_id=item.id, snapshot_code=item.code,
+                                    snapshot_family=item.family, snapshot_description=description,
+                                    system_qty=expected, physical_qty=actual, snapshot_unit_cost=cost,
+                                    snapshot_currency=currency)
+        snapshot = "Taladro percutor 800 W"
+        db.add_all([
+            line(old, drill, 10, 8, description=snapshot), line(old, gloves, 5, 5),
+            # The same SKU counted in two places of the latest audit: one short, one over.
+            line(latest, drill, 10, 7, description=snapshot), line(latest, drill, 4, 5, description=snapshot),
+            line(latest, gloves, 5, 7, cost=4), line(latest, tape, 2, None),
+            line(running, drill, 3, 1, description=snapshot), line(running, gloves, 1, 2, cost=5, currency="USD"),
+            # Inserted out of order: the newest log must win, not the last one written.
+            models.AuditLog(audit_id=latest.id, action="GUARDAR_CONTEO",
+                            created_at=datetime(2026, 2, 12, 9, 30, tzinfo=timezone.utc)),
+            models.AuditLog(audit_id=latest.id, action="CREAR_AUDITORIA",
+                            created_at=datetime(2026, 2, 10, 15, 0, tzinfo=timezone.utc)),
+            models.AuditLog(audit_id=running.id, action="CREAR_AUDITORIA"),
+        ])
+        first_id, second_id, annex_id = first.id, second.id, annex.id
+        db.commit()
+
+    response = client.get("/api/dashboard/management")
+    assert response.status_code == 200, response.text
+    report = response.json()
+
+    # Concentration keeps shortage and surplus apart, from the latest audit of each location only.
+    entries = {(c["warehouse_id"], c["subwarehouse_id"], c["code"], c["currency"]): c for c in report["concentration"]}
+    assert all(c["value"] == c["shortage"] + c["surplus"] for c in entries.values())
+    assert {key: (c["family"], c["description"], c["shortage"], c["surplus"], c["value"]) for key, c in entries.items()} == {
+        (first_id, None, "P-1", "PEN"): ("Herramientas", snapshot, 30, 10, 40),
+        (first_id, None, "P-2", "PEN"): ("Seguridad", "Guantes de nitrilo", 0, 8, 8),
+        (second_id, annex_id, "P-1", "PEN"): ("Herramientas", snapshot, 20, 0, 20),
+        (second_id, annex_id, "P-2", "USD"): ("Seguridad", "Guantes de nitrilo", 0, 5, 5),
+    }
+    pen = next(m for m in report["current"]["money"] if m["currency"] == "PEN")
+    assert sum(c["shortage"] for c in entries.values() if c["currency"] == "PEN") == pen["shortage"] == 50
+    assert sum(c["surplus"] for c in entries.values() if c["currency"] == "PEN") == pen["surplus"] == 18
+
+    # differences counts the closed audits with any difference, whichever its direction.
+    products = {p["code"]: (p["audits"], p["shortages"], p["surpluses"], p["differences"]) for p in report["products"]}
+    assert products == {"P-1": (2, 2, 1, 2), "P-2": (2, 0, 1, 1)}
+
+    history = {entry["number"]: entry for entry in report["history"]}
+    assert history["AUD-1"]["last_activity"] is None
+    assert datetime.fromisoformat(history["AUD-2"]["last_activity"]) == datetime(2026, 2, 12, 9, 30, tzinfo=timezone.utc)
+    assert datetime.fromisoformat(history["AUD-3"]["last_activity"]).tzinfo is not None
+    assert all("last_activity" not in row for row in report["locations"] + report["options"]["audits"])
+
+
+def test_management_dashboard_lists_every_subwarehouse_while_a_warehouse_is_selected(client):
+    with SessionLocal() as db:
+        first = models.Warehouse(code="A", name="Almacén A")
+        second = models.Warehouse(code="B", name="Almacén B")
+        product = models.Product(code="P-1", description="Producto 1")
+        db.add_all([first, second, product])
+        db.flush()
+        zone = models.Subwarehouse(code="A-1", name="Zona A", warehouse_id=first.id)
+        annex = models.Subwarehouse(code="B-1", name="Anexo B", warehouse_id=second.id)
+        db.add_all([zone, annex])
+        db.flush()
+        audits = [models.Audit(number="AUD-A", warehouse_id=first.id, subwarehouse_id=zone.id, period="2026-02"),
+                  models.Audit(number="AUD-B", warehouse_id=second.id, subwarehouse_id=annex.id, period="2026-02")]
+        db.add_all(audits)
+        db.flush()
+        db.add_all(models.AuditLine(audit_id=audit.id, product_id=product.id, snapshot_code="P-1", system_qty=2,
+                                    physical_qty=2, snapshot_unit_cost=1) for audit in audits)
+        first_id, second_id, zone_id, annex_id = first.id, second.id, zone.id, annex.id
+        db.commit()
+
+    expected = [{"id": annex_id, "warehouse_id": second_id, "name": "Anexo B", "active": True},
+                {"id": zone_id, "warehouse_id": first_id, "name": "Zona A", "active": True}]
+    for params, numbers in [({}, {"AUD-A", "AUD-B"}), ({"warehouse_id": first_id}, {"AUD-A"})]:
+        response = client.get("/api/dashboard/management", params=params)
+        assert response.status_code == 200, response.text
+        report = response.json()
+        assert report["options"]["subwarehouses"] == expected
+        assert {entry["number"] for entry in report["history"]} == numbers

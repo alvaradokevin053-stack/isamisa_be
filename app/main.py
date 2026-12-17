@@ -15,6 +15,7 @@ import secrets
 from openpyxl import load_workbook
 from .config import settings
 from .database import Base, engine, get_db, SessionLocal
+from .dashboard import router as dashboard_router, record_initial_count
 from . import models, schemas
 from .security import MODULES, hash_password, hash_session_token, serialize_permissions, verify_password
 from .stock import available_stock_lines, current_stock_base, current_stock_data, router as stock_router, warehouse_stock_summary
@@ -102,6 +103,7 @@ app = FastAPI(
     openapi_url=None if settings.production else "/openapi.json",
 )
 app.include_router(stock_router)
+app.include_router(dashboard_router)
 
 SESSION_COOKIE = "isamisa_session"
 SESSION_HOURS = 8
@@ -151,7 +153,7 @@ initialize_admin()
 
 
 def required_modules(path: str, method: str) -> tuple[str, ...] | None:
-    if path == "/api/dashboard":
+    if path in ("/api/dashboard", "/api/dashboard/management"):
         return ("dashboard",)
     if path == "/api/dashboard/analysis":
         return ("dashboard", "reports")
@@ -689,16 +691,15 @@ def list_warehouse_evaluations(db: Session = Depends(get_db)):
     return [{"id":x.id,"audit_id":x.audit_id,"warehouse_id":x.warehouse_id,"subwarehouse_id":x.subwarehouse_id,"period":x.period,"auditor":x.auditor,"scores":json.loads(x.scores_json or "[]"),"observations":x.observations,"score_percent":x.score_percent,"status":x.status,"created_at":x.created_at.isoformat()} for x in rows]
 
 @app.post("/api/warehouse-evaluations", status_code=201)
-def create_warehouse_evaluation(payload: dict, db: Session = Depends(get_db)):
+def create_warehouse_evaluation(payload: dict, db: Session = Depends(get_db),
+                                user: models.User = Depends(require_current_user)):
     try:
         audit_id=int(payload["audit_id"]) if payload.get("audit_id") is not None else None
         requested_warehouse_id=int(payload.get("warehouse_id",0))
         requested_subwarehouse_id=int(payload["subwarehouse_id"]) if payload.get("subwarehouse_id") is not None else None
     except (TypeError,ValueError):
         raise HTTPException(400,"La ubicación o auditoría indicada no es válida")
-    audit=db.get(models.Audit,audit_id) if audit_id is not None else None
-    if audit_id is not None and not audit: raise HTTPException(404,"Auditoría no encontrada")
-    if audit and audit.status != "EVALUACION": raise HTTPException(409,"La auditoría no está en la etapa de evaluación")
+    audit=lock_audit(audit_id,db,("EVALUACION",),"La auditoría no está en la etapa de evaluación") if audit_id is not None else None
     wh=db.get(models.Warehouse,audit.warehouse_id if audit else requested_warehouse_id)
     if not wh: raise HTTPException(404,"Almacén no encontrado")
     subid=audit.subwarehouse_id if audit else requested_subwarehouse_id
@@ -732,7 +733,7 @@ def create_warehouse_evaluation(payload: dict, db: Session = Depends(get_db)):
     item.score_percent=percent
     item.auditor=auditor
     if audit:
-        db.add(models.AuditLog(audit_id=audit.id,actor=auditor,action="EVALUACION_GUARDADA",details=f"Evaluación de almacén registrada: {percent:.2f}%"))
+        db.add(models.AuditLog(audit_id=audit.id,actor=user.username,action="EVALUACION_GUARDADA",details=f"Evaluación de almacén registrada: {percent:.2f}%"))
     db.commit(); db.refresh(item)
     return {"id":item.id,"audit_id":item.audit_id,"score_percent":percent,"status":item.status}
 
@@ -741,8 +742,11 @@ def list_audits(db: Session = Depends(get_db)):
     return db.scalars(select(models.Audit).order_by(models.Audit.created_at.desc())).all()
 
 @app.post("/api/audits", response_model=schemas.AuditOut, status_code=201)
-def create_audit(payload: schemas.AuditIn, db: Session = Depends(get_db)):
-    parent = db.get(models.Warehouse, payload.warehouse_id)
+def create_audit(payload: schemas.AuditIn, db: Session = Depends(get_db),
+                 user: models.User = Depends(require_current_user)):
+    # Lock the warehouse so concurrent requests cannot open two audits for the same location.
+    begin_sqlite_write(db)
+    parent = db.get(models.Warehouse, payload.warehouse_id, with_for_update=True)
     if not parent:
         raise HTTPException(404, "Almacén no encontrado.")
     if not parent.active:
@@ -801,7 +805,7 @@ def create_audit(payload: schemas.AuditIn, db: Session = Depends(get_db)):
                 ))
         base_detail = f"Base automática: carga #{last_import.id}" if last_import and item.audit_type == "GENERAL" else "Auditoría sin base automática"
         db.add(models.AuditLog(audit_id=item.id, action="CREAR_AUDITORIA",
-            actor=item.responsible, details=f"{base_detail}; tipo {item.audit_type}; corte {item.snapshot_at.isoformat()}"))
+            actor=user.username, details=f"{base_detail}; tipo {item.audit_type}; corte {item.snapshot_at.isoformat()}"))
         db.commit()
         db.refresh(item)
         return item
@@ -823,17 +827,35 @@ def list_audit_lines(audit_id: int, db: Session = Depends(get_db)):
         for row in rows
     ]
 
-def lock_counting_audit(audit_id: int, db: Session):
-    begin_sqlite_write(db)
-    audit = db.get(models.Audit, audit_id, with_for_update=True)
+def checked_audit(audit: models.Audit | None, statuses: tuple[str, ...], message: str) -> models.Audit:
     if not audit:
         raise HTTPException(404, "Auditoría no encontrada.")
-    if audit.status != "EN_PROCESO":
-        raise HTTPException(409, "La auditoría no está abierta para conteo.")
+    if audit.status not in statuses:
+        raise HTTPException(409, message)
     return audit
 
 
-def append_count_line(db, audit, product, payload, system_qty, *, action="AGREGAR_PRODUCTO", actor=None):
+def lock_audit(audit_id: int, db: Session, statuses: tuple[str, ...], message: str) -> models.Audit:
+    # Every stage change and line edit locks the audit row first, so concurrent requests apply one at a time.
+    begin_sqlite_write(db)
+    return checked_audit(db.get(models.Audit, audit_id, with_for_update=True), statuses, message)
+
+
+def lock_audit_line(line_id: int, db: Session, statuses: tuple[str, ...], message: str):
+    begin_sqlite_write(db)
+    audit_id = db.scalar(select(models.AuditLine.audit_id).where(models.AuditLine.id == line_id))
+    if audit_id is None:
+        raise HTTPException(404, "Línea no encontrada")
+    audit = checked_audit(db.get(models.Audit, audit_id, with_for_update=True), statuses, message)
+    # Read the line after the audit lock so it includes edits committed while this request waited.
+    return audit, db.get(models.AuditLine, line_id, with_for_update=True)
+
+
+def lock_counting_audit(audit_id: int, db: Session):
+    return lock_audit(audit_id, db, ("EN_PROCESO",), "La auditoría no está abierta para conteo.")
+
+
+def append_count_line(db, audit, product, payload, system_qty, actor, *, action="AGREGAR_PRODUCTO"):
     row = models.AuditLine(audit_id=audit.id, product_id=product.id, system_qty=system_qty,
         snapshot_code=product.code, snapshot_description=product.description,
         snapshot_family=product.family, snapshot_unit=product.unit,
@@ -843,13 +865,16 @@ def append_count_line(db, audit, product, payload, system_qty, *, action="AGREGA
         reason=payload.reason, notes=payload.notes)
     db.add(row)
     db.flush()
-    db.add(models.AuditLog(audit_id=audit.id, audit_line_id=row.id, actor=actor or audit.responsible,
+    db.add(models.AuditLog(audit_id=audit.id, audit_line_id=row.id, actor=actor,
         action=action, details=f"Producto {product.code} agregado a la auditoría"))
+    if row.physical_qty is not None:
+        record_initial_count(db, audit, row.id, row.physical_qty, actor)
     return row
 
 
 @app.post("/api/audits/{audit_id}/lines", response_model=schemas.AuditLineOut, status_code=201)
-def add_audit_line(audit_id: int, payload: schemas.AuditLineIn, db: Session = Depends(get_db)):
+def add_audit_line(audit_id: int, payload: schemas.AuditLineIn, db: Session = Depends(get_db),
+                   user: models.User = Depends(require_current_user)):
     audit = lock_counting_audit(audit_id, db)
     product = db.get(models.Product, payload.product_id)
     if not product:
@@ -866,7 +891,7 @@ def add_audit_line(audit_id: int, payload: schemas.AuditLineIn, db: Session = De
                 stock_line.quantity for stock_line in available_stock_lines(db, latest_import.id)
                 if stock_line.code.strip() == product.code
             )
-    row = append_count_line(db, audit, product, payload, system_qty)
+    row = append_count_line(db, audit, product, payload, system_qty, user.username)
     db.commit()
     db.refresh(row)
     result = schemas.AuditLineOut.model_validate(row).model_dump()
@@ -889,7 +914,7 @@ def register_audit_product(audit_id: int, payload: schemas.AuditProductIn, db: S
         db.rollback()
         raise HTTPException(409, duplicate_message) from exc
     row = append_count_line(db, audit, product, schemas.AuditLineIn(product_id=product.id), 0,
-                            action="REGISTRAR_PRODUCTO", actor=user.username)
+                            user.username, action="REGISTRAR_PRODUCTO")
     row.snapshot_unit_cost = payload.unit_cost
     db.commit()
     db.refresh(row)
@@ -932,12 +957,13 @@ def import_products(file: UploadFile = File(...), db: Session = Depends(get_db))
 
 
 @app.post("/api/audits/{audit_id}/import-base")
-def import_audit_base(audit_id: int, file: UploadFile = File(...), db: Session = Depends(get_db)):
-    audit=db.get(models.Audit,audit_id)
-    if not audit: raise HTTPException(404,'Auditoría no encontrada')
-    if audit.status!='EN_PROCESO': raise HTTPException(409,'La auditoría no está abierta')
+def import_audit_base(audit_id: int, file: UploadFile = File(...), db: Session = Depends(get_db),
+                      user: models.User = Depends(require_current_user)):
     try:
         ws=load_workbook(BytesIO(file.file.read()),data_only=True).active
+    except Exception as ex: raise HTTPException(400,f'Error en base de auditoría: {ex}')
+    lock_audit(audit_id,db,("EN_PROCESO",),'La auditoría no está abierta')
+    try:
         headers=[str(c.value or '').strip().lower() for c in ws[1]]
         aliases={'code':['code','codigo','código'],'description':['description','descripcion','descripción'],'family':['family','familia'],'unit':['unit','unidad'],'qty':['system_qty','cantidad sistema','cantidad','stock'],'cost':['unit_cost','costo','cost','costo unitario']}
         idx={k:next((headers.index(a) for a in v if a in headers),None) for k,v in aliases.items()}
@@ -971,17 +997,18 @@ def import_audit_base(audit_id: int, file: UploadFile = File(...), db: Session =
                 added+=1
             except Exception:
                 errors+=1
-        db.commit(); db.add(models.AuditLog(audit_id=audit_id,action='IMPORTAR_BASE',details=f'{added} líneas agregadas; {skipped} omitidas; {errors} filas con error')); db.commit()
+        db.add(models.AuditLog(audit_id=audit_id,actor=user.username,action='IMPORTAR_BASE',details=f'{added} líneas agregadas; {skipped} omitidas; {errors} filas con error')); db.commit()
         return {'added':added,'skipped':skipped,'errors':errors,'costs_included':idx['cost'] is not None}
     except Exception as ex: db.rollback(); raise HTTPException(400,f'Error en base de auditoría: {ex}')
 
 @app.post("/api/audits/{audit_id}/import-costs")
-def import_audit_costs(audit_id: int, file: UploadFile = File(...), db: Session = Depends(get_db)):
-    audit=db.get(models.Audit,audit_id)
-    if not audit: raise HTTPException(404,'Auditoría no encontrada')
-    if audit.status not in ('EN_PROCESO','CIERRE'): raise HTTPException(409,'Solo se pueden completar costos antes del cierre')
+def import_audit_costs(audit_id: int, file: UploadFile = File(...), db: Session = Depends(get_db),
+                       user: models.User = Depends(require_current_user)):
     try:
         ws=load_workbook(BytesIO(file.file.read()),data_only=True).active
+    except Exception as ex: raise HTTPException(400,f'Error al importar costos: {ex}')
+    audit=lock_audit(audit_id,db,('EN_PROCESO','CIERRE'),'Solo se pueden completar costos antes del cierre')
+    try:
         headers=[str(c.value or '').strip().lower() for c in ws[1]]
         codeidx=next((headers.index(x) for x in ['code','codigo','código'] if x in headers),None)
         costidx=next((headers.index(x) for x in ['unit_cost','costo','cost','costo unitario','valor unitario'] if x in headers),None)
@@ -1001,16 +1028,14 @@ def import_audit_costs(audit_id: int, file: UploadFile = File(...), db: Session 
                 skipped+=1
             else:
                 line.snapshot_unit_cost=cost; updated+=1
-        db.add(models.AuditLog(audit_id=audit_id,action='IMPORTAR_COSTOS',details=f'{updated} líneas valorizadas; {missing} códigos no encontrados en la base de auditoría'))
+        db.add(models.AuditLog(audit_id=audit_id,actor=user.username,action='IMPORTAR_COSTOS',details=f'{updated} líneas valorizadas; {missing} códigos no encontrados en la base de auditoría'))
         db.commit(); return {'updated':updated,'not_found':missing,'skipped':skipped}
     except Exception as ex: db.rollback(); raise HTTPException(400,f'Error al importar costos: {ex}')
 
 @app.put("/api/audit-lines/{line_id}")
-def update_audit_line(line_id:int,payload:schemas.AuditLineUpdate,db:Session=Depends(get_db)):
-    line=db.get(models.AuditLine,line_id)
-    if not line: raise HTTPException(404,'Línea no encontrada')
-    audit=db.get(models.Audit,line.audit_id)
-    if audit.status!='EN_PROCESO': raise HTTPException(409,'Auditoría cerrada')
+def update_audit_line(line_id:int,payload:schemas.AuditLineUpdate,db:Session=Depends(get_db),
+                      user:models.User=Depends(require_current_user)):
+    audit,line=lock_audit_line(line_id,db,("EN_PROCESO",),'Auditoría cerrada')
     if payload.count_confirmed and payload.physical_qty != line.system_qty:
         raise HTTPException(400, "La conformidad solo se puede marcar si el conteo coincide con el sistema.")
     reason = "" if payload.count_confirmed else payload.reason.strip()
@@ -1028,7 +1053,7 @@ def update_audit_line(line_id:int,payload:schemas.AuditLineUpdate,db:Session=Dep
         value = getattr(payload, field)
         if value is not None:
             setattr(line, field, value.strip())
-    db.add(models.AuditLog(audit_id=audit.id, audit_line_id=line.id, actor=audit.responsible,
+    db.add(models.AuditLog(audit_id=audit.id, audit_line_id=line.id, actor=user.username,
         action='ACTUALIZAR_CONTEO',
         details=f'{line.snapshot_code}: conteo {previous_qty if previous_qty is not None else "pendiente"} → {payload.physical_qty}; condición {payload.condition}; motivo {reason}; conformidad {"sí" if line.count_confirmed else "no"}'))
     db.commit(); db.refresh(line)
@@ -1038,15 +1063,10 @@ def update_audit_line(line_id:int,payload:schemas.AuditLineUpdate,db:Session=Dep
 
 @app.put("/api/audit-lines/{line_id}/reconciliation")
 def update_audit_line_reconciliation(line_id: int, payload: schemas.AuditLineReconciliationUpdate,
-                                     db: Session = Depends(get_db)):
-    line = db.get(models.AuditLine, line_id)
-    if not line:
-        raise HTTPException(404, "Línea no encontrada")
-    audit = db.get(models.Audit, line.audit_id)
-    if not audit:
-        raise HTTPException(404, "Auditoría no encontrada")
-    if audit.status != "CONCILIACION":
-        raise HTTPException(409, "La decisión solo se puede editar durante la conciliación")
+                                     db: Session = Depends(get_db),
+                                     user: models.User = Depends(require_current_user)):
+    audit, line = lock_audit_line(line_id, db, ("CONCILIACION",),
+                                  "La decisión solo se puede editar durante la conciliación")
     if line.physical_qty is None:
         raise HTTPException(409, "No se puede conciliar un producto sin conteo físico")
 
@@ -1066,7 +1086,7 @@ def update_audit_line_reconciliation(line_id: int, payload: schemas.AuditLineRec
     db.add(models.AuditLog(
         audit_id=audit.id,
         audit_line_id=line.id,
-        actor=audit.responsible,
+        actor=user.username,
         action="CONCILIAR_LINEA",
         details=f"{line.snapshot_code}: resultado {previous_reason} → {reason or 'sin clasificación'}; condición {previous_condition} → {condition}; observación actualizada",
     ))
@@ -1078,7 +1098,8 @@ def update_audit_line_reconciliation(line_id: int, payload: schemas.AuditLineRec
     return result
 
 @app.post("/api/audits/{audit_id}/complete-count")
-def complete_audit_count(audit_id: int, payload: schemas.AuditCountBatch, db: Session = Depends(get_db)):
+def complete_audit_count(audit_id: int, payload: schemas.AuditCountBatch, db: Session = Depends(get_db),
+                         user: models.User = Depends(require_current_user)):
     audit = lock_counting_audit(audit_id, db)
 
     lines = db.scalars(select(models.AuditLine).where(models.AuditLine.audit_id == audit_id)).all()
@@ -1114,6 +1135,8 @@ def complete_audit_count(audit_id: int, payload: schemas.AuditCountBatch, db: Se
             reason = "FALTANTE"
         elif item.physical_qty > line.system_qty and not reason:
             reason = "SOBRANTE"
+        if line.physical_qty is None:
+            record_initial_count(db, audit, line.id, item.physical_qty, user.username)
         line.physical_qty = item.physical_qty
         line.count_confirmed = item.count_confirmed if item.count_confirmed is not None else (
             line.count_confirmed and item.physical_qty == line.system_qty
@@ -1130,7 +1153,7 @@ def complete_audit_count(audit_id: int, payload: schemas.AuditCountBatch, db: Se
     pending = len(lines) - counted
     if payload.lines:
         confirmed = sum(lines_by_id[item.line_id].count_confirmed for item in payload.lines)
-        db.add(models.AuditLog(audit_id=audit.id, actor=audit.responsible,
+        db.add(models.AuditLog(audit_id=audit.id, actor=user.username,
             action="GUARDAR_CONTEO",
             details=f"Se procesaron {len(payload.lines)} líneas; {confirmed} conformidades registradas; {pending} productos pendientes"))
     if pending:
@@ -1138,18 +1161,15 @@ def complete_audit_count(audit_id: int, payload: schemas.AuditCountBatch, db: Se
         return {"status": audit.status, "complete": False, "lines": len(lines), "counted": counted, "pending": pending}
 
     audit.status = "EVALUACION"
-    db.add(models.AuditLog(audit_id=audit.id, actor=audit.responsible, action="CONTEO_COMPLETADO",
+    db.add(models.AuditLog(audit_id=audit.id, actor=user.username, action="CONTEO_COMPLETADO",
         details=f"Conteo completo; {len(lines)} productos pasan a evaluación de almacenes"))
     db.commit()
     return {"status": audit.status, "complete": True, "lines": len(lines), "counted": counted, "pending": 0}
 
 @app.post("/api/audits/{audit_id}/evaluation")
-def start_audit_evaluation(audit_id: int, db: Session = Depends(get_db)):
-    audit = db.get(models.Audit, audit_id)
-    if not audit:
-        raise HTTPException(404, "Auditoría no encontrada")
-    if audit.status != "EN_PROCESO":
-        raise HTTPException(409, "La auditoría debe estar en conteo para iniciar la evaluación")
+def start_audit_evaluation(audit_id: int, db: Session = Depends(get_db),
+                           user: models.User = Depends(require_current_user)):
+    audit = lock_audit(audit_id, db, ("EN_PROCESO",), "La auditoría debe estar en conteo para iniciar la evaluación")
     lines = db.scalars(select(models.AuditLine).where(models.AuditLine.audit_id == audit_id)).all()
     if not lines:
         raise HTTPException(400, "La auditoría no contiene productos")
@@ -1157,7 +1177,7 @@ def start_audit_evaluation(audit_id: int, db: Session = Depends(get_db)):
     if pending:
         raise HTTPException(400, f"Faltan {pending} productos por contar")
     audit.status = "EVALUACION"
-    db.add(models.AuditLog(audit_id=audit.id, actor=audit.responsible, action="CONTEO_COMPLETADO",
+    db.add(models.AuditLog(audit_id=audit.id, actor=user.username, action="CONTEO_COMPLETADO",
         details=f"Conteo completo; {len(lines)} productos pasan a evaluación de almacenes"))
     db.commit()
     return {"status": audit.status, "lines": len(lines)}
@@ -1205,12 +1225,9 @@ def build_audit_valuation(lines):
 
 
 @app.post("/api/audits/{audit_id}/reconcile")
-def move_audit_to_reconciliation(audit_id: int, db: Session = Depends(get_db)):
-    audit = db.get(models.Audit, audit_id)
-    if not audit:
-        raise HTTPException(404, "Auditoría no encontrada")
-    if audit.status != "EVALUACION":
-        raise HTTPException(409, "La auditoría debe completar la evaluación antes de conciliar")
+def move_audit_to_reconciliation(audit_id: int, db: Session = Depends(get_db),
+                                 user: models.User = Depends(require_current_user)):
+    audit = lock_audit(audit_id, db, ("EVALUACION",), "La auditoría debe completar la evaluación antes de conciliar")
     evaluation = db.scalar(select(models.WarehouseEvaluation).where(models.WarehouseEvaluation.audit_id == audit_id))
     if not evaluation:
         raise HTTPException(400, "Guarda la evaluación de almacenes antes de continuar")
@@ -1221,19 +1238,16 @@ def move_audit_to_reconciliation(audit_id: int, db: Session = Depends(get_db)):
     if pending:
         raise HTTPException(400, f"Faltan {pending} productos por contar")
     audit.status = "CONCILIACION"
-    db.add(models.AuditLog(audit_id=audit.id, actor=audit.responsible, action="EVALUACION_COMPLETADA",
+    db.add(models.AuditLog(audit_id=audit.id, actor=user.username, action="EVALUACION_COMPLETADA",
         details=f"Evaluación de almacenes {evaluation.score_percent:.2f}%; {len(lines)} productos pasan a conciliación"))
     db.commit()
     return {"status": audit.status, "lines": len(lines), "evaluation_percent": evaluation.score_percent}
 
 
 @app.post("/api/audits/{audit_id}/prepare-close")
-def prepare_audit_close(audit_id: int, db: Session = Depends(get_db)):
-    audit = db.get(models.Audit, audit_id)
-    if not audit:
-        raise HTTPException(404, "Auditoría no encontrada")
-    if audit.status != "CONCILIACION":
-        raise HTTPException(409, "La auditoría debe estar en conciliación para preparar el cierre")
+def prepare_audit_close(audit_id: int, db: Session = Depends(get_db),
+                        user: models.User = Depends(require_current_user)):
+    audit = lock_audit(audit_id, db, ("CONCILIACION",), "La auditoría debe estar en conciliación para preparar el cierre")
     lines = db.scalars(select(models.AuditLine).where(models.AuditLine.audit_id == audit_id)).all()
     if not lines:
         raise HTTPException(400, "La auditoría no contiene productos")
@@ -1242,17 +1256,15 @@ def prepare_audit_close(audit_id: int, db: Session = Depends(get_db)):
     if any(line.physical_qty != line.system_qty and not (line.reason or "").strip() for line in lines):
         raise HTTPException(400, "Todas las diferencias deben tener un motivo")
     audit.status = "CIERRE"
-    db.add(models.AuditLog(audit_id=audit.id, actor=audit.responsible, action="CONCILIACION_COMPLETADA",
+    db.add(models.AuditLog(audit_id=audit.id, actor=user.username, action="CONCILIACION_COMPLETADA",
         details=f"Conciliación aprobada; {len(lines)} productos pasan a cierre"))
     db.commit()
     return {"status": audit.status, "valuation": build_audit_valuation(lines)}
 
 
 @app.post("/api/audits/{audit_id}/close")
-def close_audit(audit_id:int,db:Session=Depends(get_db)):
-    audit=db.get(models.Audit,audit_id)
-    if not audit: raise HTTPException(404,'Auditoría no encontrada')
-    if audit.status != 'CIERRE': raise HTTPException(409,'La auditoría debe completar la conciliación y preparar su cierre')
+def close_audit(audit_id:int,db:Session=Depends(get_db),user:models.User=Depends(require_current_user)):
+    audit=lock_audit(audit_id,db,('CIERRE',),'La auditoría debe completar la conciliación y preparar su cierre')
     lines=db.scalars(select(models.AuditLine).where(models.AuditLine.audit_id==audit_id)).all()
     if not lines: raise HTTPException(400,'La auditoría no contiene líneas')
     if any(x.physical_qty is None for x in lines): raise HTTPException(400,'Completa todos los conteos antes del cierre')
@@ -1263,7 +1275,7 @@ def close_audit(audit_id:int,db:Session=Depends(get_db)):
         raise HTTPException(409,f"Completa los costos unitarios de {len(valuation['unvalued_lines'])} productos para cerrar con valorizado.")
     audit.status='CERRADO'; audit.closed_at=models.utcnow()
     audit.closed_valuation_json=json.dumps(valuation,ensure_ascii=False)
-    db.add(models.AuditLog(audit_id=audit_id,actor=audit.responsible,action='CIERRE',
+    db.add(models.AuditLog(audit_id=audit_id,actor=user.username,action='CIERRE',
         details=f"Cierre con {len(lines)} líneas; valorizado por moneda: {json.dumps(valuation['by_currency'],ensure_ascii=False)}"))
     db.commit()
     return {'status':'CERRADO','lines':len(lines),'valuation':valuation}
@@ -1365,12 +1377,15 @@ def audits_dashboard(warehouse_id: int | None = None, subwarehouse_id: int | Non
     auditor_metrics = defaultdict(lambda: {"auditor": "", "counted": 0, "exact": 0})
     period_metrics = defaultdict(lambda: {"period": "", "counted": 0, "exact": 0})
     subwarehouse_metrics = defaultdict(lambda: {"subwarehouse_id": None, "subwarehouse_name": "Almacén principal", "counted": 0, "exact": 0})
+    warehouse_names = {w.id: w.name for w in db.scalars(select(models.Warehouse)).all()}
+    subwarehouse_names = {sub.id: sub.name for sub in db.scalars(select(models.Subwarehouse)).all()}
     for audit in audits:
         warehouse_metrics[audit.warehouse_id]["warehouse_id"] = audit.warehouse_id
         warehouse_metrics[audit.warehouse_id]["audits"] += 1
         sub_metric = subwarehouse_metrics[audit.subwarehouse_id or 0]
         sub_metric["subwarehouse_id"] = audit.subwarehouse_id
-        sub_metric["subwarehouse_name"] = "Almacén principal"
+        if audit.subwarehouse_id:
+            sub_metric["subwarehouse_name"] = subwarehouse_names.get(audit.subwarehouse_id, "Subalmacén")
     for line in lines:
         audit = audit_by_id[line.audit_id]
         if line.physical_qty is None:
@@ -1386,8 +1401,6 @@ def audits_dashboard(warehouse_id: int | None = None, subwarehouse_id: int | Non
         auditor_metric["auditor"] = audit.responsible
         auditor_metric["counted"] += 1
         sub_metric = subwarehouse_metrics[audit.subwarehouse_id or 0]
-        if audit.subwarehouse_id:
-            sub_metric["subwarehouse_name"] = subwarehouse_names.get(audit.subwarehouse_id, "Subalmacén")
         sub_metric["counted"] += 1
         period_metric = period_metrics[audit.period]
         period_metric["period"] = audit.period
@@ -1426,8 +1439,6 @@ def audits_dashboard(warehouse_id: int | None = None, subwarehouse_id: int | Non
             row["eri"] = round(row["exact"] / row["counted"] * 100, 2) if row["counted"] else 0
         return rows
 
-    warehouse_names = {w.id: w.name for w in db.scalars(select(models.Warehouse)).all()}
-    subwarehouse_names = {sub.id: sub.name for sub in db.scalars(select(models.Subwarehouse)).all()}
     warehouse_rows = add_eri(list(warehouse_metrics.values()))
     for row in warehouse_rows:
         row["warehouse_name"] = warehouse_names.get(row["warehouse_id"], "")
@@ -1471,12 +1482,14 @@ def dashboard_analysis(warehouse_id: int | None = None, period: str | None = Non
     audit_ids = [a.id for a in audits]
     if not audit_ids:
         return {"warehouse_id": warehouse_id, "period": period, "top_shortages": [], "top_surpluses": [], "family_summary": [], "factory_failures": [], "valuation_by_currency": [], "counted_lines": 0, "eri_by_quantity": [], "eri_by_location": [], "eri_by_lot": []}
-    lines = db.scalars(select(models.AuditLine).where(models.AuditLine.audit_id.in_(audit_ids))).all()
+    lines = db.execute(select(models.AuditLine, models.Product)
+                       .outerjoin(models.Product, models.Product.id == models.AuditLine.product_id)
+                       .where(models.AuditLine.audit_id.in_(audit_ids))).all()
     shortage_items, surplus_items, family_map, factory_map = {}, {}, {}, {}
     quantity_map, location_map, lot_map = {}, {}, {}
     valuation_map = {}
     counted_lines = 0
-    for line in lines:
+    for line, product in lines:
         currency = (line.snapshot_currency or "PEN").upper()
         valuation = valuation_map.setdefault(currency, {
             "currency": currency, "system_value": 0, "physical_value": 0,
@@ -1515,7 +1528,6 @@ def dashboard_analysis(warehouse_id: int | None = None, period: str | None = Non
             row["counted"] += 1
             if exact:
                 row["exact"] += 1
-        product = db.get(models.Product, line.product_id)
         code = line.snapshot_code or (product.code if product else str(line.product_id))
         desc = line.snapshot_description or (product.description if product else "Producto")
         family = line.snapshot_family or (product.family if product else "Sin familia") or "Sin familia"
@@ -1563,17 +1575,19 @@ def list_findings(db: Session = Depends(get_db)):
     return [{"id":r.id,"warehouse_id":r.warehouse_id,"audit_id":r.audit_id,"evaluation_id":r.evaluation_id,"period":r.period,"title":r.title,"description":r.description,"severity":r.severity,"status":r.status,"owner":r.owner,"due_date":r.due_date,"created_at":r.created_at.isoformat()} for r in rows]
 
 @app.post("/api/audit-findings",status_code=201)
-def create_finding(payload:dict,db:Session=Depends(get_db)):
-    if not db.get(models.Warehouse,int(payload.get("warehouse_id",0))): raise HTTPException(404,"Almacén no encontrado")
-    r=models.AuditFinding(**{k:payload.get(k) for k in ["warehouse_id","audit_id","evaluation_id","period","title","description","severity","status","owner","due_date"]})
+def create_finding(payload:schemas.AuditFindingIn,db:Session=Depends(get_db)):
+    if not db.get(models.Warehouse,payload.warehouse_id): raise HTTPException(404,"Almacén no encontrado")
+    if payload.audit_id is not None and not db.get(models.Audit,payload.audit_id): raise HTTPException(404,"Auditoría no encontrada")
+    if payload.evaluation_id is not None and not db.get(models.WarehouseEvaluation,payload.evaluation_id):
+        raise HTTPException(404,"Evaluación no encontrada")
+    r=models.AuditFinding(**payload.model_dump())
     db.add(r);db.commit();db.refresh(r);return {"id":r.id,"status":r.status}
 
 @app.patch("/api/audit-findings/{fid}")
-def update_finding(fid:int,payload:dict,db:Session=Depends(get_db)):
-    r=db.get(models.AuditFinding,fid);
+def update_finding(fid:int,payload:schemas.AuditFindingUpdate,db:Session=Depends(get_db)):
+    r=db.get(models.AuditFinding,fid)
     if not r: raise HTTPException(404,"Hallazgo no encontrado")
-    for k in ["title","description","severity","status","owner","due_date"]:
-        if k in payload: setattr(r,k,payload[k])
+    for k,v in payload.model_dump(exclude_unset=True,exclude_none=True).items(): setattr(r,k,v)
     db.commit();return {"id":r.id,"status":r.status}
 
 @app.get("/api/audit-action-plans")
@@ -1582,17 +1596,16 @@ def list_action_plans(db:Session=Depends(get_db)):
     return [{"id":r.id,"finding_id":r.finding_id,"action":r.action,"owner":r.owner,"due_date":r.due_date,"status":r.status,"progress":r.progress,"notes":r.notes} for r in rows]
 
 @app.post("/api/audit-action-plans",status_code=201)
-def create_action_plan(payload:dict,db:Session=Depends(get_db)):
-    if not db.get(models.AuditFinding,int(payload.get("finding_id",0))): raise HTTPException(404,"Hallazgo asociado no encontrado")
-    r=models.AuditActionPlan(finding_id=payload["finding_id"],action=payload["action"],owner=payload.get("owner",""),due_date=payload.get("due_date",""),notes=payload.get("notes",""))
+def create_action_plan(payload:schemas.AuditActionPlanIn,db:Session=Depends(get_db)):
+    if not db.get(models.AuditFinding,payload.finding_id): raise HTTPException(404,"Hallazgo asociado no encontrado")
+    r=models.AuditActionPlan(**payload.model_dump())
     db.add(r);db.commit();db.refresh(r);return {"id":r.id}
 
 @app.patch("/api/audit-action-plans/{pid}")
-def update_action_plan(pid:int,payload:dict,db:Session=Depends(get_db)):
-    r=db.get(models.AuditActionPlan,pid);
+def update_action_plan(pid:int,payload:schemas.AuditActionPlanUpdate,db:Session=Depends(get_db)):
+    r=db.get(models.AuditActionPlan,pid)
     if not r: raise HTTPException(404,"Plan no encontrado")
-    for k in ["status","progress","owner","due_date","notes"]:
-        if k in payload: setattr(r,k,payload[k])
+    for k,v in payload.model_dump(exclude_unset=True,exclude_none=True).items(): setattr(r,k,v)
     db.commit();return {"id":r.id,"status":r.status}
 
 @app.get("/api/audit-evidence")
@@ -1604,7 +1617,8 @@ def list_evidence(db:Session=Depends(get_db)):
 def upload_evidence(warehouse_id:int|None=None, finding_id:int|None=None, audit_id:int|None=None,
                     audit_line_id:int|None=None, note:str="", file:UploadFile | None=File(default=None),
                     catalog_photo: UploadFile | None = File(default=None),
-                    observation: str | None = Form(default=None), db:Session=Depends(get_db)):
+                    observation: str | None = Form(default=None), db:Session=Depends(get_db),
+                    user:models.User=Depends(require_current_user)):
     if file is None and catalog_photo is None:
         raise HTTPException(422, "Selecciona un archivo de evidencia o una foto de catálogo.")
     note = (observation if observation is not None else note).strip()
@@ -1631,7 +1645,7 @@ def upload_evidence(warehouse_id:int|None=None, finding_id:int|None=None, audit_
     photo = None
     if catalog_photo is not None:
         photo = add_product_photo(db, line.product_id, catalog_photo, note)
-        db.add(models.AuditLog(audit_id=audit.id, audit_line_id=line.id, actor=audit.responsible,
+        db.add(models.AuditLog(audit_id=audit.id, audit_line_id=line.id, actor=user.username,
                               action="AGREGAR_FOTO_CATALOGO", details=f"Foto de catálogo guardada para {line.snapshot_code}"))
     dest = evidence = None
     try:
@@ -1652,7 +1666,7 @@ def upload_evidence(warehouse_id:int|None=None, finding_id:int|None=None, audit_
             db.add(evidence)
             if audit:
                 db.add(models.AuditLog(audit_id=audit.id, audit_line_id=line.id if line else None,
-                    actor=audit.responsible, action="ADJUNTAR_EVIDENCIA", details=f"Evidencia adjunta: {safe}"))
+                    actor=user.username, action="ADJUNTAR_EVIDENCIA", details=f"Evidencia adjunta: {safe}"))
         db.commit()
     except Exception:
         db.rollback()

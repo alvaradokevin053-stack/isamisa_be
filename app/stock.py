@@ -44,6 +44,11 @@ def _eligible_current_base():
     return and_(Base.deleted_at.is_(None), or_(Base.is_current.is_(True), Base.is_current.is_(None)))
 
 
+def current_stock_ids():
+    return (select(func.max(Base.id).label("id")).where(_eligible_current_base())
+            .group_by(Base.warehouse_id, Base.subwarehouse_id).cte())
+
+
 def current_stock_base(db: Session, warehouse_id: int, subwarehouse_id: int | None, *, lock=False):
     statement = select(Base).where(
         _location_scope(warehouse_id, subwarehouse_id),
@@ -305,7 +310,7 @@ def warehouse_stock_summary(db: Session):
     if db.get_bind().dialect.name == "sqlite" and not db.in_transaction():
         db.connection().exec_driver_sql("BEGIN")
     location = (Base.warehouse_id, Base.subwarehouse_id)
-    current = select(func.max(Base.id).label("id")).where(_eligible_current_base()).group_by(*location).cte()
+    current = current_stock_ids()
     versions = select(Base.id, Base.warehouse_id, Base.subwarehouse_id, Base.imported_at,
                       func.row_number().over(partition_by=location, order_by=Base.id).label("version")).subquery()
     live_lines = Line.__table__.join(current, current.c.id == Line.stock_import_id)
