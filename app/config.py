@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     initial_admin_password: SecretStr | None = None
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     auth_cookie_secure: bool = False
+    # Minutos sin actividad tras los cuales la sesión se cierra y se pide ingresar de nuevo.
+    session_idle_minutes: int = 10
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     @property

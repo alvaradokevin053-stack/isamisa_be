@@ -20,6 +20,7 @@ LIMA = timezone(timedelta(hours=-5))
 INITIAL_ACTION = "REGISTRAR_CONTEO_INICIAL"
 NON_INVENTORY = ("SERVICIO", "SERVICIOS", "NO INVENTARIABLE")
 CLOSED = ("CERRADO", "CERRADA")
+ANNULLED = "ANULADO"
 MONEY_FIELDS = ("programmed", "system", "physical", "shortage", "surplus")
 
 
@@ -250,7 +251,8 @@ def management_dashboard(
     # Every subwarehouse, even with a warehouse selected: the location selector lists all of them.
     subs = [dict(id=s.id, warehouse_id=s.warehouse_id, name=s.name, active=bool(s.active))
             for s in db.scalars(select(Subwarehouse).order_by(Subwarehouse.name))]
-    query = select(Audit)
+    # Las tomas anuladas no forman parte de ningún indicador.
+    query = select(Audit).where(Audit.status != ANNULLED)
     if warehouse_id is not None:
         query = query.where(Audit.warehouse_id == warehouse_id)
     if subwarehouse_id is not None:

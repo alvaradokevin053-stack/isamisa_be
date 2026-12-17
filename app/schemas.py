@@ -1,6 +1,6 @@
-from pydantic import BaseModel, Field, ConfigDict, field_validator
+from pydantic import BaseModel, Field, ConfigDict, field_serializer, field_validator
 from typing import Literal, Optional
-from datetime import datetime
+from datetime import datetime, timezone
 
 class WarehouseIn(BaseModel):
     code: str = Field(default="", max_length=30)
@@ -96,7 +96,21 @@ class AuditOut(BaseModel):
     created_at: datetime
     snapshot_at: Optional[datetime] = None
     closed_at: Optional[datetime] = None
+    cancelled_at: Optional[datetime] = None
+    # Las tomas anteriores a la anulación tienen estos campos vacíos (NULL) en la base.
+    cancelled_by: Optional[str] = None
+    cancel_reason: Optional[str] = None
     model_config = ConfigDict(from_attributes=True)
+
+    @field_serializer("created_at", "snapshot_at", "closed_at", "cancelled_at")
+    def _utc(self, value: Optional[datetime]):
+        # SQLite y MySQL devuelven la fecha sin zona, pero se guardó en UTC: se marca para que el navegador la convierta.
+        if value is None:
+            return None
+        return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).isoformat()
+
+class AuditCancelIn(BaseModel):
+    reason: str = Field(min_length=1, max_length=500)
 
 class AuditLineIn(BaseModel):
     product_id: int

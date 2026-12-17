@@ -2,7 +2,7 @@ from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, Req
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
-from sqlalchemy import select, func, delete, case, and_, or_, inspect
+from sqlalchemy import select, func, delete, update, case, and_, or_, inspect
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from io import BytesIO
 from collections import defaultdict
@@ -15,7 +15,7 @@ import secrets
 from openpyxl import load_workbook
 from .config import settings
 from .database import Base, engine, get_db, SessionLocal
-from .dashboard import router as dashboard_router, record_initial_count
+from .dashboard import ANNULLED, router as dashboard_router, record_initial_count
 from . import models, schemas
 from .security import MODULES, hash_password, hash_session_token, serialize_permissions, verify_password
 from .stock import available_stock_lines, current_stock_base, current_stock_data, router as stock_router, warehouse_stock_summary
@@ -44,9 +44,17 @@ def ensure_account_activity_columns():
     ensure_compatibility_columns("user_sessions", {"user_agent": "VARCHAR(255) DEFAULT ''"})
 
 
+
+def ensure_audit_cancellation_columns():
+    # Motivo, responsable y fecha de la anulación de una toma creada por error.
+    ensure_compatibility_columns("audits", {
+        "cancelled_at": "DATETIME", "cancelled_by": "VARCHAR(120) DEFAULT ''", "cancel_reason": "TEXT",
+    })
+
 Base.metadata.create_all(bind=engine)
 ensure_user_deletion_column()
 ensure_account_activity_columns()
+ensure_audit_cancellation_columns()
 ensure_compatibility_columns("stock_imports", {
     "is_current": "BOOLEAN", "deleted_at": "DATETIME", "deleted_by": "VARCHAR(40)",
 })
@@ -114,6 +122,28 @@ app.include_router(dashboard_router)
 
 SESSION_COOKIE = "isamisa_session"
 SESSION_HOURS = 8
+# La sesión vence tras este tiempo sin actividad; cada solicitud la renueva hasta el máximo de SESSION_HOURS.
+SESSION_IDLE = timedelta(minutes=max(1, settings.session_idle_minutes))
+SESSION_TOUCH_INTERVAL = timedelta(seconds=30)
+
+
+def as_utc(value: datetime) -> datetime:
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def session_deadline(created_at: datetime, now: datetime) -> datetime:
+    return min(as_utc(created_at) + timedelta(hours=SESSION_HOURS), now + SESSION_IDLE)
+
+
+def limit_open_sessions_to_idle_window():
+    # Sesiones creadas con la regla anterior (8 horas fijas) pasan a vencer por inactividad.
+    limit = datetime.now(timezone.utc) + SESSION_IDLE
+    with SessionLocal() as db:
+        db.execute(update(models.UserSession).where(models.UserSession.expires_at > limit).values(expires_at=limit))
+        db.commit()
+
+
+limit_open_sessions_to_idle_window()
 INITIAL_ADMIN_PASSWORD = "ADMIN2026"
 
 
@@ -226,8 +256,19 @@ async def authenticate_api_request(request: Request, call_next):
 
         request.state.user = user
         request.state.session_id = session.id
+        now = datetime.now(timezone.utc)
+        deadline = session_deadline(session.created_at, now)
+        if path != "/api/auth/logout" and deadline - as_utc(session.expires_at) >= SESSION_TOUCH_INTERVAL:
+            try:
+                # Conexión aparte: confirmar en `db` expiraría el usuario que usan los endpoints.
+                with engine.begin() as connection:
+                    connection.execute(update(models.UserSession).where(
+                        models.UserSession.id == session.id,
+                    ).values(expires_at=deadline))
+            except DBAPIError:
+                pass  # Renovar es oportunista: la siguiente solicitud lo vuelve a intentar.
         if user.must_change_password and path not in (
-            "/api/auth/me", "/api/auth/password", "/api/auth/logout"
+            "/api/auth/me", "/api/auth/password", "/api/auth/logout", "/api/auth/keepalive"
         ):
             return JSONResponse(status_code=403, content={"detail": "Debes cambiar tu contraseña para continuar."})
 
@@ -235,7 +276,7 @@ async def authenticate_api_request(request: Request, call_next):
             if user.role != "ADMIN":
                 return JSONResponse(status_code=403, content={"detail": "Solo un administrador puede gestionar usuarios."})
         elif path.startswith("/api/auth/"):
-            if path not in ("/api/auth/me", "/api/auth/logout", "/api/auth/password", "/api/auth/profile") \
+            if path not in ("/api/auth/me", "/api/auth/logout", "/api/auth/password", "/api/auth/profile", "/api/auth/keepalive") \
                     and path != "/api/auth/sessions" and not path.startswith("/api/auth/sessions/"):
                 return JSONResponse(status_code=404, content={"detail": "Ruta no encontrada."})
         else:
@@ -316,7 +357,7 @@ def login(payload: schemas.LoginIn, request: Request, response: Response, db: Se
 
     token = secrets.token_urlsafe(32)
     now = datetime.now(timezone.utc)
-    expires_at = now + timedelta(hours=SESSION_HOURS)
+    expires_at = session_deadline(now, now)
     db.add(models.UserSession(
         user_id=user.id,
         token_hash=hash_session_token(token),
@@ -325,21 +366,31 @@ def login(payload: schemas.LoginIn, request: Request, response: Response, db: Se
     ))
     user.last_login_at = now
     db.commit()
+    # Cookie de sesión (sin max_age): el navegador la descarta al cerrarse.
     response.set_cookie(
         SESSION_COOKIE,
         token,
-        max_age=SESSION_HOURS * 60 * 60,
         httponly=True,
         secure=settings.auth_cookie_secure,
         samesite="lax",
         path="/",
     )
-    return public_user(user)
+    return session_user(user)
+
+
+def session_user(user: models.User) -> dict:
+    return {**public_user(user), "session_idle_minutes": int(SESSION_IDLE.total_seconds() // 60)}
 
 
 @app.get("/api/auth/me")
 def current_user(user: models.User = Depends(require_current_user)):
-    return public_user(user)
+    return session_user(user)
+
+
+@app.post("/api/auth/keepalive", status_code=204)
+def keep_session_alive(_user: models.User = Depends(require_current_user)):
+    # El middleware ya renovó el vencimiento; la app lo llama mientras la persona trabaja sin guardar.
+    return Response(status_code=204)
 
 
 @app.post("/api/auth/logout")
@@ -582,7 +633,7 @@ def health():
 def dashboard(db: Session = Depends(get_db)):
     warehouses = db.scalar(select(func.count()).select_from(models.Warehouse)) or 0
     products = db.scalar(select(func.count()).select_from(models.Product)) or 0
-    audits = db.scalar(select(func.count()).select_from(models.Audit)) or 0
+    audits = db.scalar(select(func.count()).select_from(models.Audit).where(models.Audit.status != ANNULLED)) or 0
     active = db.scalar(select(func.count()).select_from(models.Audit).where(
         models.Audit.status.in_(("EN_PROCESO", "EVALUACION", "CONCILIACION", "CIERRE"))
     )) or 0
@@ -933,6 +984,40 @@ def create_audit(payload: schemas.AuditIn, db: Session = Depends(get_db),
     except IntegrityError:
         db.rollback()
         raise HTTPException(409, "El número de auditoría ya existe.")
+
+OPEN_AUDIT_STATUSES = ("EN_PROCESO", "EVALUACION", "CONCILIACION", "CIERRE")
+AUDIT_STATUS_LABELS = {
+    "EN_PROCESO": "conteo", "EVALUACION": "evaluación", "CONCILIACION": "conciliación",
+    "CIERRE": "pendiente de cierre", "CERRADO": "cerrada", "CERRADA": "cerrada",
+}
+
+
+@app.post("/api/audits/{audit_id}/cancel", response_model=schemas.AuditOut)
+def cancel_audit(audit_id: int, payload: schemas.AuditCancelIn, db: Session = Depends(get_db),
+                 user: models.User = Depends(require_current_user)):
+    """Anula una toma creada por error. Es definitivo: la toma queda en solo lectura y fuera de los indicadores."""
+    reason = " ".join(payload.reason.split())
+    if len(reason) < 10:
+        raise HTTPException(422, "Describe el motivo de la anulación (al menos 10 caracteres).")
+    begin_sqlite_write(db)
+    audit = db.get(models.Audit, audit_id, with_for_update=True)
+    if not audit:
+        raise HTTPException(404, "Auditoría no encontrada.")
+    if audit.status == ANNULLED:
+        raise HTTPException(409, "La auditoría ya está anulada.")
+    if audit.status not in OPEN_AUDIT_STATUSES and user.role != "ADMIN":
+        raise HTTPException(403, "Solo un administrador puede anular una auditoría cerrada.")
+    previous = audit.status
+    audit.status = ANNULLED
+    audit.cancelled_at = models.utcnow()
+    audit.cancelled_by = user.display_name or user.username
+    audit.cancel_reason = reason
+    db.add(models.AuditLog(audit_id=audit.id, actor=user.username, action="ANULAR_AUDITORIA",
+                           details=f"Anulada en etapa {AUDIT_STATUS_LABELS.get(previous, previous)}. Motivo: {reason}"))
+    db.commit()
+    db.refresh(audit)
+    return audit
+
 
 @app.get("/api/audits/{audit_id}/lines", response_model=list[schemas.AuditLineOut])
 def list_audit_lines(audit_id: int, db: Session = Depends(get_db)):
@@ -1424,7 +1509,7 @@ def close_audit(audit_id:int,db:Session=Depends(get_db),user:models.User=Depends
 def audit_history(audit_id: int, db: Session = Depends(get_db)):
     if not db.get(models.Audit, audit_id): raise HTTPException(404,'Auditoría no encontrada')
     logs=db.scalars(select(models.AuditLog).where(models.AuditLog.audit_id==audit_id).order_by(models.AuditLog.created_at.desc())).all()
-    return [{'id':r.id,'audit_line_id':r.audit_line_id,'actor':r.actor,'action':r.action,'details':r.details,'created_at':r.created_at.isoformat()} for r in logs]
+    return [{'id':r.id,'audit_line_id':r.audit_line_id,'actor':r.actor,'action':r.action,'details':r.details,'created_at':as_utc(r.created_at).isoformat()} for r in logs]
 
 @app.get("/api/audits/{audit_id}/summary")
 def audit_summary(audit_id:int,db:Session=Depends(get_db)):
@@ -1480,7 +1565,7 @@ def audits_dashboard(warehouse_id: int | None = None, subwarehouse_id: int | Non
                     period: str | None = None, responsible: str | None = None,
                     date_from: date | None = None, date_to: date | None = None,
                     db: Session = Depends(get_db)):
-    audit_stmt = select(models.Audit)
+    audit_stmt = select(models.Audit).where(models.Audit.status != ANNULLED)
     if warehouse_id is not None:
         audit_stmt = audit_stmt.where(models.Audit.warehouse_id == warehouse_id)
     if subwarehouse_id is not None:
@@ -1613,7 +1698,7 @@ def audits_dashboard(warehouse_id: int | None = None, subwarehouse_id: int | Non
 @app.get("/api/dashboard/analysis")
 def dashboard_analysis(warehouse_id: int | None = None, period: str | None = None, db: Session = Depends(get_db)):
     """Economic and operational analysis for the 360 dashboard, scoped by warehouse."""
-    audit_stmt = select(models.Audit)
+    audit_stmt = select(models.Audit).where(models.Audit.status != ANNULLED)
     if warehouse_id is not None:
         audit_stmt = audit_stmt.where(models.Audit.warehouse_id == warehouse_id)
     if period is not None:
@@ -1717,7 +1802,9 @@ def list_findings(db: Session = Depends(get_db)):
 @app.post("/api/audit-findings",status_code=201)
 def create_finding(payload:schemas.AuditFindingIn,db:Session=Depends(get_db)):
     if not db.get(models.Warehouse,payload.warehouse_id): raise HTTPException(404,"Almacén no encontrado")
-    if payload.audit_id is not None and not db.get(models.Audit,payload.audit_id): raise HTTPException(404,"Auditoría no encontrada")
+    finding_audit = db.get(models.Audit,payload.audit_id) if payload.audit_id is not None else None
+    if payload.audit_id is not None and not finding_audit: raise HTTPException(404,"Auditoría no encontrada")
+    if finding_audit and finding_audit.status == ANNULLED: raise HTTPException(409,"La auditoría está anulada")
     if payload.evaluation_id is not None and not db.get(models.WarehouseEvaluation,payload.evaluation_id):
         raise HTTPException(404,"Evaluación no encontrada")
     r=models.AuditFinding(**payload.model_dump())

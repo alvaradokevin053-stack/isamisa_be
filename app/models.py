@@ -66,6 +66,10 @@ class Audit(Base):
     snapshot_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     closed_valuation_json: Mapped[str] = mapped_column(Text, default="")
+    # Anulación: la toma se conserva para trazabilidad, pero deja de contar en indicadores y reportes.
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancelled_by: Mapped[str] = mapped_column(String(120), default="")
+    cancel_reason: Mapped[str] = mapped_column(Text, default="")
     lines: Mapped[list["AuditLine"]] = relationship(back_populates="audit", cascade="all, delete-orphan")
 
 class AuditLine(Base):

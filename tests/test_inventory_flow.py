@@ -1,6 +1,7 @@
 """Pruebas de regresión de stock y auditorías con una base temporal aislada."""
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import tempfile
@@ -9,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
 from pydantic import SecretStr
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 
 _db_temp = tempfile.TemporaryDirectory(prefix="gi_isamisa_test_")
 os.environ["DATABASE_URL"] = f"sqlite:///{_db_temp.name}/test.db"
@@ -359,6 +360,67 @@ def test_login_records_last_access_and_sessions_can_be_closed(client):
         assert phone.get("/api/auth/me").status_code == 401
         assert client.get("/api/auth/me").status_code == 200
         assert [item["current"] for item in client.get("/api/auth/sessions").json()] == [True]
+
+
+def _move_session(**fields):
+    with SessionLocal() as db:
+        session = db.scalars(select(models.UserSession)).one()
+        for name, value in fields.items():
+            setattr(session, name, value)
+        db.commit()
+
+
+def _session_expiry():
+    with SessionLocal() as db:
+        return api_module.as_utc(db.scalars(select(models.UserSession)).one().expires_at)
+
+
+def test_sessions_close_after_idle_minutes_and_activity_renews_them():
+    with TestClient(app) as browser:
+        login = browser.post("/api/auth/login", json={"username": "TESTADMIN", "password": "TestAdmin2026"})
+        assert login.status_code == 200
+        assert login.json()["session_idle_minutes"] == 10
+        cookie = login.headers["set-cookie"].lower()
+        assert "max-age" not in cookie and "expires" not in cookie  # el navegador la descarta al cerrarse
+        now = datetime.now(timezone.utc)
+        assert timedelta(minutes=9) < _session_expiry() - now <= timedelta(minutes=10, seconds=5)
+
+        # Con actividad, el vencimiento se corre a 10 minutos desde la última solicitud.
+        _move_session(expires_at=now + timedelta(minutes=4))
+        assert browser.post("/api/auth/keepalive").status_code == 204
+        assert _session_expiry() - datetime.now(timezone.utc) > timedelta(minutes=9)
+
+        # Nunca supera las 8 horas desde el ingreso.
+        _move_session(created_at=now - timedelta(hours=8) + timedelta(minutes=3), expires_at=now + timedelta(minutes=1))
+        assert browser.get("/api/auth/me").json()["session_idle_minutes"] == 10
+        assert _session_expiry() <= now + timedelta(minutes=3, seconds=5)
+
+        # Sin actividad durante el plazo, la sesión deja de valer.
+        _move_session(expires_at=datetime.now(timezone.utc) - timedelta(seconds=1))
+        assert browser.get("/api/auth/me").status_code == 401
+        assert browser.post("/api/auth/keepalive").status_code == 401
+
+
+def test_keepalive_is_allowed_before_the_forced_password_change(client):
+    created = client.post("/api/users", json={
+        "username": "nuevo.ingreso", "display_name": "Nuevo Ingreso", "role": "USUARIO",
+        "password": "Temporal2026", "permissions": ["audits"],
+    })
+    assert created.status_code == 201, created.text
+    with TestClient(app) as newcomer:
+        assert newcomer.post("/api/auth/login", json={"username": "NUEVO.INGRESO", "password": "Temporal2026"}).status_code == 200
+        assert newcomer.post("/api/auth/keepalive").status_code == 204
+        assert newcomer.get("/api/audits").status_code == 403
+
+
+def test_sessions_from_the_previous_eight_hour_rule_are_limited_on_startup():
+    with SessionLocal() as db:
+        user = db.scalars(select(models.User)).one()
+        db.add(models.UserSession(user_id=user.id, token_hash="x" * 64,
+                                  expires_at=datetime.now(timezone.utc) + timedelta(hours=7)))
+        db.commit()
+    api_module.limit_open_sessions_to_idle_window()
+    assert _session_expiry() - datetime.now(timezone.utc) <= timedelta(minutes=10, seconds=5)
 
 
 def test_users_update_their_own_profile(client):
@@ -1400,6 +1462,107 @@ def test_audit_history_records_the_signed_in_user_at_every_stage(client):
     }
     assert {entry['actor'] for entry in history} == {'TESTADMIN'}
     assert client.get('/api/audits').json()[0]['responsible'] == 'Responsable asignado'
+
+
+def _audit_with_stock(client, code='A-1'):
+    warehouse = client.post('/api/warehouses', json={'name': f'Almacén {code}', 'code': ''}).json()
+    headers = ['Codigo', 'Familia', 'Descripcion', 'Unidad', 'Cantidad', 'Moneda', 'Costo']
+    assert client.post(f"/api/stock-imports?warehouse_id={warehouse['id']}", files={
+        'file': excel(headers, [[code, 'A', 'Producto A', 'UND', 5, 'PEN', 10]])}).status_code == 200
+    created = client.post('/api/audits', json={'warehouse_id': warehouse['id'], 'period': '2026-12', 'responsible': 'Kevin'})
+    assert created.status_code == 201, created.text
+    return warehouse, created.json()
+
+
+def _close_audit(client, audit):
+    line = client.get(f"/api/audits/{audit['id']}/lines").json()[0]
+    assert client.post(f"/api/audits/{audit['id']}/complete-count", json={
+        'lines': [{'line_id': line['id'], 'physical_qty': line['system_qty']}]}).json()['complete'] is True
+    complete_warehouse_evaluation(client, audit)
+    assert client.post(f"/api/audits/{audit['id']}/reconcile").status_code == 200
+    assert client.post(f"/api/audits/{audit['id']}/prepare-close").status_code == 200
+    assert client.post(f"/api/audits/{audit['id']}/close").status_code == 200
+
+
+def test_audit_created_by_mistake_is_annulled_and_frees_its_location(client):
+    warehouse, audit = _audit_with_stock(client)
+    line = client.get(f"/api/audits/{audit['id']}/lines").json()[0]
+    assert client.put(f"/api/audit-lines/{line['id']}", json={'physical_qty': 4}).status_code == 200
+    assert client.get('/api/dashboard').json()['audits'] == 1
+
+    assert client.post(f"/api/audits/{audit['id']}/cancel", json={'reason': '   '}).status_code == 422
+    assert client.post(f"/api/audits/{audit['id']}/cancel", json={'reason': 'error'}).status_code == 422
+    cancelled = client.post(f"/api/audits/{audit['id']}/cancel", json={'reason': '  Creada  con el almacén equivocado '})
+    assert cancelled.status_code == 200, cancelled.text
+    body = cancelled.json()
+    assert body['status'] == 'ANULADO'
+    assert body['cancel_reason'] == 'Creada con el almacén equivocado'
+    assert body['cancelled_by'] == 'Test Admin'
+    assert body['cancelled_at'].endswith('+00:00') and body['created_at'].endswith('+00:00')
+    assert client.post(f"/api/audits/{audit['id']}/cancel", json={'reason': 'Creada con el almacén equivocado'}).status_code == 409
+    assert client.post('/api/audits/999999/cancel', json={'reason': 'Creada con el almacén equivocado'}).status_code == 404
+
+    # Queda en solo lectura.
+    assert client.put(f"/api/audit-lines/{line['id']}", json={'physical_qty': 5}).status_code == 409
+    assert client.post(f"/api/audits/{audit['id']}/complete-count", json={'lines': []}).status_code == 409
+    assert client.post(f"/api/audits/{audit['id']}/evaluation").status_code == 409
+    assert client.post('/api/audit-findings', json={
+        'warehouse_id': warehouse['id'], 'audit_id': audit['id'], 'period': '2026-12', 'title': 'Hallazgo',
+    }).status_code == 409
+    history = client.get(f"/api/audits/{audit['id']}/history").json()
+    assert history[0]['action'] == 'ANULAR_AUDITORIA' and history[0]['actor'] == 'TESTADMIN'
+    assert history[0]['created_at'].endswith('+00:00')
+    assert 'etapa conteo' in history[0]['details'] and 'almacén equivocado' in history[0]['details']
+
+    # Se conserva en el listado, pero no en indicadores.
+    assert [item['status'] for item in client.get('/api/audits').json()] == ['ANULADO']
+    assert client.get('/api/dashboard').json()['audits'] == 0
+    management = client.get('/api/dashboard/management')
+    assert management.status_code == 200 and audit['number'] not in management.text
+    assert audit['number'] not in client.get('/api/audits/dashboard').text
+
+    # La ubicación queda libre para crear la toma correcta.
+    again = client.post('/api/audits', json={'warehouse_id': warehouse['id'], 'period': '2026-12', 'responsible': 'Kevin'})
+    assert again.status_code == 201, again.text
+    assert again.json()['number'] != audit['number']
+
+
+def test_only_admins_annul_closed_audits(client):
+    _, open_audit = _audit_with_stock(client, 'A-1')
+    _, closed_audit = _audit_with_stock(client, 'B-1')
+    _close_audit(client, closed_audit)
+    created = client.post('/api/users', json={
+        'username': 'auditor', 'display_name': 'Auditor Campo', 'role': 'USUARIO',
+        'password': 'Temporal2026', 'permissions': ['audits'],
+    })
+    assert created.status_code == 201, created.text
+    with SessionLocal() as db:
+        db.get(models.User, created.json()['id']).must_change_password = False
+        db.commit()
+    with TestClient(app) as auditor:
+        assert auditor.post('/api/auth/login', json={'username': 'AUDITOR', 'password': 'Temporal2026'}).status_code == 200
+        denied = auditor.post(f"/api/audits/{closed_audit['id']}/cancel", json={'reason': 'Cerrada por error en otro periodo'})
+        assert denied.status_code == 403
+        allowed = auditor.post(f"/api/audits/{open_audit['id']}/cancel", json={'reason': 'Duplicada con otra toma abierta'})
+        assert allowed.status_code == 200 and allowed.json()['cancelled_by'] == 'Auditor Campo'
+    admin = client.post(f"/api/audits/{closed_audit['id']}/cancel", json={'reason': 'Cerrada por error en otro periodo'})
+    assert admin.status_code == 200
+    assert 'etapa cerrada' in client.get(f"/api/audits/{closed_audit['id']}/history").json()[0]['details']
+
+
+def test_audit_cancellation_columns_migrate_existing_databases(monkeypatch, tmp_path):
+    legacy_engine = create_engine(f"sqlite:///{tmp_path / 'legacy-audits.db'}")
+    try:
+        with legacy_engine.begin() as conn:
+            conn.exec_driver_sql("CREATE TABLE audits (id INTEGER PRIMARY KEY, status VARCHAR(30))")
+            conn.exec_driver_sql("INSERT INTO audits (id, status) VALUES (3, 'CERRADO')")
+        monkeypatch.setattr(api_module, "engine", legacy_engine)
+        api_module.ensure_audit_cancellation_columns()
+        api_module.ensure_audit_cancellation_columns()
+        with legacy_engine.connect() as conn:
+            assert conn.exec_driver_sql("SELECT id, cancelled_at, cancelled_by, cancel_reason FROM audits").all() == [(3, None, "", None)]
+    finally:
+        legacy_engine.dispose()
 
 
 def test_concurrent_requests_open_and_close_an_audit_only_once(client):
