@@ -9,7 +9,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
     && groupadd --gid 10001 isamisa \
     && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin isamisa \
-    && install -d -o 10001 -g 10001 -m 0750 /app/audit_uploads
+    && install -d -o 10001 -g 10001 -m 0750 /app/audit_uploads /app/rq_uploads
 
 COPY app/ ./app/
 

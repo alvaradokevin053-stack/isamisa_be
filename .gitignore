@@ -9,4 +9,5 @@ __pycache__/
 *.db
 *.db-*
 /audit_uploads/
+/rq_uploads/
 .DS_Store

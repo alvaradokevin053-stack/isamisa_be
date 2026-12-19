@@ -229,7 +229,7 @@ class UserCreateIn(BaseModel):
     username: str = Field(min_length=3, max_length=40, pattern=r"^[A-Za-z0-9._-]+$")
     display_name: str = Field(min_length=1, max_length=120)
     job_title: str = Field(default="", max_length=80)
-    role: str = Field(default="USUARIO", pattern=r"^(ADMIN|USUARIO)$")
+    role: str = Field(default="USUARIO", pattern=r"^(ADMIN|SUPERVISOR|USUARIO)$")
     password: str = Field(min_length=8, max_length=128)
     permissions: list[str] = Field(default_factory=list)
 
@@ -237,7 +237,7 @@ class UserCreateIn(BaseModel):
 class UserUpdateIn(BaseModel):
     display_name: str = Field(min_length=1, max_length=120)
     job_title: str = Field(default="", max_length=80)
-    role: str = Field(pattern=r"^(ADMIN|USUARIO)$")
+    role: str = Field(pattern=r"^(ADMIN|SUPERVISOR|USUARIO)$")
     active: bool
     permissions: list[str] = Field(default_factory=list)
 

@@ -16,7 +16,10 @@ from openpyxl import load_workbook
 from .config import settings
 from .database import Base, engine, get_db, SessionLocal
 from .dashboard import ANNULLED, router as dashboard_router, record_initial_count
-from . import models, schemas
+from . import models, schemas, rq_models  # noqa: F401  (rq_models registra las tablas del módulo RQ)
+from .rq import router as rq_router
+from .rq_dashboard import router as rq_dashboard_router
+from .rq_panel import router as rq_panel_router
 from .security import MODULES, hash_password, hash_session_token, serialize_permissions, verify_password
 from .stock import available_stock_lines, current_stock_base, current_stock_data, router as stock_router, warehouse_stock_summary
 
@@ -119,6 +122,9 @@ app = FastAPI(
 )
 app.include_router(stock_router)
 app.include_router(dashboard_router)
+app.include_router(rq_dashboard_router)
+app.include_router(rq_panel_router)
+app.include_router(rq_router)
 
 SESSION_COOKIE = "isamisa_session"
 SESSION_HOURS = 8
@@ -198,7 +204,7 @@ def required_modules(path: str, method: str) -> tuple[str, ...] | None:
         return ("dashboard", "reports")
     if path in ("/api/warehouses", "/api/subwarehouses") or path.startswith(("/api/warehouses/", "/api/subwarehouses/")):
         if method == "GET" and path in ("/api/warehouses", "/api/subwarehouses"):
-            return ("dashboard", "master_data", "warehouses", "audits", "labels", "reports")
+            return ("dashboard", "master_data", "warehouses", "audits", "labels", "reports", "receipts")
         return ("warehouses",)
     if path.startswith("/api/product-photos/"):
         return ("master_data", "audits") if method == "GET" else ("master_data",)
@@ -206,7 +212,7 @@ def required_modules(path: str, method: str) -> tuple[str, ...] | None:
         return ("master_data", "audits") if method == "GET" else ("master_data",)
     if path == "/api/products" or path.startswith("/api/products/"):
         if method == "GET":
-            return ("master_data", "audits", "labels")
+            return ("master_data", "audits", "labels", "receipts")
         return ("master_data",)
     if path == "/api/stock-imports/current":
         return ("master_data", "audits", "labels")
@@ -222,6 +228,9 @@ def required_modules(path: str, method: str) -> tuple[str, ...] | None:
         if path.endswith("/summary") or path.endswith("/history"):
             return ("audits", "dashboard")
         return ("audits",)
+    if path == "/api/rq" or path.startswith("/api/rq/"):
+        # Recepciones: gestión integral de requerimientos (RQ). Las acciones de supervisor se validan en cada endpoint.
+        return ("receipts",)
     if path.startswith((
         "/api/warehouse-evaluations",
         "/api/audit-lines",

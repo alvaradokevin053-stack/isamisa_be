@@ -28,6 +28,7 @@ services:
         aliases: [isamisa-api]
     volumes:
       - audit-uploads:/app/audit_uploads
+      - rq-uploads:/app/rq_uploads
     depends_on:
       mysql:
         condition: service_healthy
@@ -64,3 +65,4 @@ networks:
 volumes:
   mysql-data:
   audit-uploads:
+  rq-uploads:
