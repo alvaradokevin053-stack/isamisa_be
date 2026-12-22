@@ -1,5 +1,5 @@
-from datetime import datetime, timezone
-from sqlalchemy import String, Integer, Float, Boolean, DateTime, ForeignKey, Text, LargeBinary
+from datetime import date, datetime, timezone
+from sqlalchemy import String, Integer, Float, Boolean, Date, DateTime, ForeignKey, Text, LargeBinary
 from sqlalchemy.dialects.mysql import MEDIUMBLOB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from .database import Base
@@ -70,6 +70,12 @@ class Audit(Base):
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     cancelled_by: Mapped[str] = mapped_column(String(120), default="")
     cancel_reason: Mapped[str] = mapped_column(Text, default="")
+    # Toma de una línea (familia) dentro de un plan de inventario parcial. Sin clave foránea declarada
+    # para no crear un ciclo con inventory_plan_lines.audit_id.
+    plan_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    plan_line_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    # Gestor asignado a la toma de una línea del plan: solo él (o un administrador) puede modificarla.
+    assigned_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     lines: Mapped[list["AuditLine"]] = relationship(back_populates="audit", cascade="all, delete-orphan")
 
 class AuditLine(Base):
@@ -93,6 +99,9 @@ class AuditLine(Base):
     reason: Mapped[str] = mapped_column(String(80), default="")
     condition: Mapped[str] = mapped_column(String(30), default="NORMAL")
     notes: Mapped[str] = mapped_column(Text, default="")
+    # Etiquetas impresas durante la toma para el producto y el motivo (SIN_ETIQUETA, DETERIORADA, DATOS_INCORRECTOS).
+    labels_printed: Mapped[int] = mapped_column(Integer, default=0)
+    label_reason: Mapped[str] = mapped_column(String(30), default="")
     audit: Mapped["Audit"] = relationship(back_populates="lines")
 
 class AuditLog(Base):
@@ -149,6 +158,8 @@ class WarehouseEvaluation(Base):
     score_percent: Mapped[float] = mapped_column(Float, default=0)
     status: Mapped[str] = mapped_column(String(30), default="REGISTRADA")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    # Evaluación única de un plan de inventario parcial (se registra al final del plan).
+    plan_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
 
 
 class AuditFinding(Base):
@@ -215,3 +226,77 @@ class UserSession(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     user_agent: Mapped[str] = mapped_column(String(255), default="")
+
+
+class InventoryPlan(Base):
+    """Inventario parcial de una ubicación, contado línea por línea (familia) en el orden sugerido.
+
+    Hasta `max_parallel` líneas pueden estar en conteo a la vez, cada una con su propio gestor.
+
+    Modalidades de plazo: MES (mes calendario), DIAS (inicio + N días), RANGO (inicio y fin) y
+    CICLICO (inicio + duración del ciclo; al cerrar se crea el siguiente ciclo de la misma serie)."""
+    __tablename__ = "inventory_plans"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    number: Mapped[str] = mapped_column(String(40), unique=True, index=True)
+    warehouse_id: Mapped[int] = mapped_column(ForeignKey("warehouses.id"), index=True)
+    subwarehouse_id: Mapped[int | None] = mapped_column(ForeignKey("subwarehouses.id"), nullable=True)
+    modality: Mapped[str] = mapped_column(String(10), default="MES")
+    start_date: Mapped[date] = mapped_column(Date)
+    end_date: Mapped[date] = mapped_column(Date)
+    cycle_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_idle_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    series_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    cycle_number: Mapped[int] = mapped_column(Integer, default=1)
+    # TODAS: todas las familias con stock (las nuevas se agregan al final). SELECCION: solo las líneas elegidas.
+    scope: Mapped[str] = mapped_column(String(10), default="TODAS")
+    # Líneas que pueden contarse a la vez, cada una con un gestor distinto. 1 = una por una.
+    max_parallel: Mapped[int] = mapped_column(Integer, default=1)
+    responsible: Mapped[str] = mapped_column(String(120), default="")
+    observations: Mapped[str] = mapped_column(Text, default="")
+    # ABIERTO -> EVALUACION -> CERRADO | CERRADO_PARCIAL; ANULADO en cualquier momento (administrador).
+    status: Mapped[str] = mapped_column(String(20), default="ABIERTO", index=True)
+    close_reason: Mapped[str] = mapped_column(Text, default="")
+    created_by: Mapped[str] = mapped_column(String(120), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    closed_by: Mapped[str] = mapped_column(String(120), default="")
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancelled_by: Mapped[str] = mapped_column(String(120), default="")
+    cancel_reason: Mapped[str] = mapped_column(Text, default="")
+
+
+class InventoryPlanLine(Base):
+    """Una familia del plan. Se cuenta con una toma propia, asignada a un gestor."""
+    __tablename__ = "inventory_plan_lines"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    plan_id: Mapped[int] = mapped_column(ForeignKey("inventory_plans.id"), index=True)
+    family: Mapped[str] = mapped_column(String(100))
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    # PLAN (universo inicial), AGREGADA (familia nueva durante el plan), ARRASTRE (pendiente del ciclo anterior).
+    origin: Mapped[str] = mapped_column(String(10), default="PLAN")
+    sku_count: Mapped[int] = mapped_column(Integer, default=0)
+    values_json: Mapped[str] = mapped_column(Text, default="{}")
+    # PENDIENTE -> EN_CONTEO -> CERRADA; INCONCLUSA (venció a medio contar), NO_CONTADA (el plan cerró sin
+    # llegar a ella) y SIN_STOCK (la familia ya no tenía SKU con stock al llegar su turno).
+    status: Mapped[str] = mapped_column(String(12), default="PENDIENTE", index=True)
+    postponed: Mapped[bool] = mapped_column(Boolean, default=False)
+    postpone_reason: Mapped[str] = mapped_column(Text, default="")
+    recount: Mapped[bool] = mapped_column(Boolean, default=False)
+    recount_reason: Mapped[str] = mapped_column(Text, default="")
+    audit_id: Mapped[int | None] = mapped_column(ForeignKey("audits.id"), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    counted: Mapped[int] = mapped_column(Integer, default=0)
+    exact: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class InventoryPlanLog(Base):
+    """Trazabilidad del plan: creación, inicio y cierre de líneas, posposiciones, reconteos, vencimiento y cierre."""
+    __tablename__ = "inventory_plan_logs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    plan_id: Mapped[int] = mapped_column(ForeignKey("inventory_plans.id"), index=True)
+    plan_line_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    actor: Mapped[str] = mapped_column(String(120), default="")
+    action: Mapped[str] = mapped_column(String(40))
+    details: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

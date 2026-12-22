@@ -100,6 +100,11 @@ class AuditOut(BaseModel):
     # Las tomas anteriores a la anulación tienen estos campos vacíos (NULL) en la base.
     cancelled_by: Optional[str] = None
     cancel_reason: Optional[str] = None
+    # Toma de una línea de un plan de inventario parcial.
+    plan_id: Optional[int] = None
+    plan_line_id: Optional[int] = None
+    # Gestor de la toma de una línea del plan; las demás tomas no tienen gestor asignado.
+    assigned_user_id: Optional[int] = None
     model_config = ConfigDict(from_attributes=True)
 
     @field_serializer("created_at", "snapshot_at", "closed_at", "cancelled_at")
@@ -137,7 +142,29 @@ class AuditLineOut(AuditLineIn):
     snapshot_currency: str = "PEN"
     condition: str = "NORMAL"
     eri: Optional[float] = None
+    labels_printed: int = 0
+    label_reason: str = ""
     model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("labels_printed", mode="before")
+    @classmethod
+    def _labels(cls, value):
+        return value or 0
+
+    @field_validator("label_reason", mode="before")
+    @classmethod
+    def _label_reason(cls, value):
+        return value or ""
+
+
+class AuditLabelItem(BaseModel):
+    line_id: int
+    copies: int = Field(ge=1, le=999)
+    reason: Literal["SIN_ETIQUETA", "DETERIORADA", "DATOS_INCORRECTOS"] = "SIN_ETIQUETA"
+
+
+class AuditLabelBatch(BaseModel):
+    items: list[AuditLabelItem] = Field(min_length=1, max_length=500)
 
 class AuditLineUpdate(BaseModel):
     physical_qty: float = Field(ge=0)

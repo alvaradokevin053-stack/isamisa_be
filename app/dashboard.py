@@ -11,7 +11,8 @@ from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from .database import get_db
-from .models import Audit, AuditLine, AuditLog, Product, StockImport, StockLine, Subwarehouse, Warehouse
+from .models import (Audit, AuditLine, AuditLog, InventoryPlanLine, Product, StockImport, StockLine, Subwarehouse,
+                     Warehouse)
 from .stock import current_stock_ids
 
 
@@ -195,6 +196,32 @@ def current_stock(db, warehouse_id, subwarehouse_id, family, sku, category):
     return stock, families, categories, skus
 
 
+def plan_rolling(entries, lines, families):
+    """ERI móvil de una ubicación contada por líneas (familias) en planes de inventario parcial.
+
+    entries: tomas de la ubicación, de la más reciente a la más antigua. Se toman las tomas de línea desde la
+    última toma general; por familia, la toma cerrada más reciente es la vigente y la cerrada anterior es la previa.
+    Una familia sin cierre aporta su toma abierta más reciente. Devuelve (vigentes, previas) por familia.
+    """
+    tramos = []
+    for audit in entries:
+        if audit.id not in families:
+            break
+        tramos.append(audit)
+    current, previous = {}, {}
+    for audit in tramos:
+        family = families[audit.id]
+        closed = audit.status in CLOSED
+        if family not in current:
+            current[family] = audit
+        elif closed and current[family].status not in CLOSED:
+            current[family] = audit
+        elif closed and family not in previous and current[family] is not audit:
+            if any(r.physical_qty is not None for r in lines[audit.id]):
+                previous[family] = audit
+    return current, previous
+
+
 def money_list(totals):
     return [dict(currency=currency, value=round(value, 2)) for currency, value in sorted(totals.items())]
 
@@ -306,16 +333,49 @@ def management_dashboard(
     for audit in selected:
         groups[(audit.warehouse_id, audit.subwarehouse_id)].append(audit)
 
+    tramo_ids = [a.id for a in selected if a.plan_line_id]
+    plan_families = dict(db.execute(
+        select(Audit.id, InventoryPlanLine.family).join(InventoryPlanLine, InventoryPlanLine.id == Audit.plan_line_id)
+        .where(Audit.id.in_(tramo_ids))).all()) if tramo_ids else {}
+
     current_audits, current_rows, paired_current, previous_rows, reconciled_rows = [], [], [], [], []
+    location_rows = {}
     locations = []
     for location, entries in groups.items():
         latest = next((a for a in entries if lines[a.id]), entries[0])
+        if audit_id is None and latest.id in plan_families:
+            # Ubicación contada por líneas: el ERI vigente es el último conteo cerrado de cada familia.
+            rolling, rolling_prev = plan_rolling(entries, lines, plan_families)
+            latest_rows = [row for audit in rolling.values() for row in lines[audit.id]]
+            prior_rows = [row for audit in rolling_prev.values() for row in lines[audit.id]]
+            current_audits.append(latest)
+            location_rows[latest.id] = latest_rows
+            current_rows.extend(latest_rows)
+            reconciled_rows.extend(row for audit in rolling.values() if audit.status in CLOSED for row in lines[audit.id])
+            current = audit_metrics(latest_rows, initial)
+            prior = audit_metrics(prior_rows, initial) if rolling_prev else None
+            if prior and current["eri"] is not None:
+                paired_current.extend(row for family, audit in rolling.items() if family in rolling_prev
+                                      for row in lines[audit.id])
+                previous_rows.extend(prior_rows)
+            for audit in rolling.values():
+                for row in lines[audit.id]:
+                    if row.physical_qty is not None and row.physical_qty != row.system_qty and valid_cost(row.snapshot_unit_cost, row.currency):
+                        key = (*location, row.family, row.code, row.currency)
+                        difference = row.physical_qty - row.system_qty
+                        concentration[key]["shortage" if difference < 0 else "surplus"] += abs(difference) * row.snapshot_unit_cost
+                        if not descriptions.get(row.code):
+                            descriptions[row.code] = row.description or ""
+            locations.append(dict(**info(latest), metrics=current, previous=prior, previous_id=None,
+                                  rolling=dict(families=len(rolling), audits=sorted(a.id for a in rolling.values()))))
+            continue
         previous_candidates = history_audits[history_audits.index(latest) + 1:] if audit_id is not None else entries[entries.index(latest) + 1:]
         previous = next((a for a in previous_candidates if (a.warehouse_id, a.subwarehouse_id) == location
                          and a.audit_type == latest.audit_type and a.status in CLOSED
                          and any(r.physical_qty is not None for r in lines[a.id])), None)
         latest_rows = lines[latest.id]
         current_audits.append(latest)
+        location_rows[latest.id] = latest_rows
         current_rows.extend(latest_rows)
         if latest.status in CLOSED:
             reconciled_rows.extend(latest_rows)
@@ -338,7 +398,7 @@ def management_dashboard(
                for audit in reversed(selected)]
     by_warehouse = defaultdict(list)
     for audit in current_audits:
-        by_warehouse[audit.warehouse_id].extend(lines[audit.id])
+        by_warehouse[audit.warehouse_id].extend(location_rows[audit.id])
     catalog_count = None
     if warehouse_id is None and subwarehouse_id is None and not any((audit_id, period, period_from, period_to, start, end, responsible, status, outcome)):
         catalog = select(func.count(Product.id)).where(

@@ -1220,6 +1220,46 @@ def test_stock_overview_bulk_deletion_and_explicit_reactivation(client):
     assert client.get(f'/api/stock-imports/{latest_id}').json()['base']['version'] == 3
 
 
+def test_stock_import_accepts_linea_header(client):
+    warehouse = client.post('/api/warehouses', json={'name': 'Central'}).json()
+    headers = ['Código', 'Línea', 'Descripción', 'U.M.', 'Cantidad', 'Moneda', 'Costo']
+    response = client.post('/api/stock-imports', params={'warehouse_id': warehouse['id']}, files={
+        'file': excel(headers, [['SKU-1', 'Abarrotes', 'Arroz', 'KG', 1, 'PEN', 2]])})
+    assert response.status_code == 200, response.text
+    detail = client.get(f"/api/stock-imports/{response.json()['import_id']}").json()
+    assert detail['lines'][0]['family'] == 'Abarrotes'
+
+    missing = client.post('/api/stock-imports/preview', params={'warehouse_id': warehouse['id']}, files={
+        'file': excel(['Código', 'Descripción', 'U.M.', 'Cantidad', 'Moneda', 'Costo'], [['SKU-2', 'Azúcar', 'KG', 1, 'PEN', 2]])})
+    assert 'Línea' in missing.text
+
+
+def test_stock_overview_hides_inactive_locations(client):
+    central = client.post('/api/warehouses', json={'name': 'Central'}).json()
+    sub = client.post('/api/subwarehouses', json={'warehouse_id': central['id'], 'name': 'Este'}).json()
+    other = client.post('/api/warehouses', json={'name': 'Otro'}).json()
+    headers = ['Código', 'Familia', 'Descripción', 'U.M.', 'Cantidad', 'Moneda', 'Costo']
+    for location in ({'warehouse_id': central['id']}, {'warehouse_id': central['id'], 'subwarehouse_id': sub['id']},
+                     {'warehouse_id': other['id']}):
+        response = client.post('/api/stock-imports', params=location, files={
+            'file': excel(headers, [['SKU-1', 'A', 'Arroz', 'KG', 1, 'PEN', 2]])})
+        assert response.status_code == 200, response.text
+    overview = '/api/stock-imports/overview'
+    locations = lambda data: {(base['warehouse_id'], base['subwarehouse_id']) for base in data['bases']}
+
+    assert client.patch(f"/api/subwarehouses/{sub['id']}/status").status_code == 200
+    data = client.get(overview).json()
+    assert locations(data) == {(central['id'], None), (other['id'], None)}
+    assert data['summary']['current'] == 2
+
+    assert client.patch(f"/api/warehouses/{other['id']}/status").status_code == 200
+    assert locations(client.get(overview).json()) == {(central['id'], None)}
+    assert len(client.get(overview, params={'include_inactive': True}).json()['bases']) == 3
+
+    assert client.patch(f"/api/warehouses/{other['id']}/status").status_code == 200
+    assert locations(client.get(overview).json()) == {(central['id'], None), (other['id'], None)}
+
+
 def test_warehouse_stock_summary_deduplicates_skus_and_keeps_currencies_and_locations(client):
     warehouse = client.post('/api/warehouses', json={'name': 'Central'}).json()
     other = client.post('/api/warehouses', json={'name': 'Independiente'}).json()
@@ -1687,3 +1727,33 @@ def test_management_dashboard_lists_every_subwarehouse_while_a_warehouse_is_sele
         report = response.json()
         assert report["options"]["subwarehouses"] == expected
         assert {entry["number"] for entry in report["history"]} == numbers
+
+
+def test_labels_printed_during_the_count_are_recorded_per_product(client):
+    warehouse = client.post('/api/warehouses', json={'name': 'Central'}).json()
+    headers = ['Código', 'Línea', 'Descripción', 'U.M.', 'Cantidad', 'Moneda', 'Costo', 'Ubicación']
+    assert client.post('/api/stock-imports', params={'warehouse_id': warehouse['id']}, files={'file': excel(headers, [
+        ['SKU-1', 'Abarrotes', 'Arroz', 'KG', 5, 'PEN', 2, 'R-01'],
+        ['SKU-2', 'Abarrotes', 'Azúcar', 'KG', 3, 'PEN', 3, 'R-02']])}).status_code == 200
+    audit = client.post('/api/audits', json={'warehouse_id': warehouse['id'], 'period': '2026-12', 'responsible': 'Kevin'}).json()
+    lines = {line['snapshot_code']: line for line in client.get(f"/api/audits/{audit['id']}/lines").json()}
+    assert lines['SKU-1']['labels_printed'] == 0 and lines['SKU-1']['label_reason'] == ''
+    url = f"/api/audits/{audit['id']}/labels"
+
+    assert client.post(url, json={'items': [{'line_id': lines['SKU-1']['id'], 'copies': 1, 'reason': 'OTRO'}]}).status_code == 422
+    assert client.post(url, json={'items': [{'line_id': 99999, 'copies': 1}]}).status_code == 404
+    recorded = client.post(url, json={'items': [{'line_id': lines['SKU-1']['id'], 'copies': 5},
+                                                {'line_id': lines['SKU-2']['id'], 'copies': 1, 'reason': 'DETERIORADA'}]})
+    assert recorded.status_code == 200, recorded.text
+    assert recorded.json()['copies'] == 6
+    assert client.post(url, json={'items': [{'line_id': lines['SKU-1']['id'], 'copies': 2}]}).status_code == 200
+
+    lines = {line['snapshot_code']: line for line in client.get(f"/api/audits/{audit['id']}/lines").json()}
+    assert (lines['SKU-1']['labels_printed'], lines['SKU-1']['label_reason']) == (7, 'SIN_ETIQUETA')
+    assert (lines['SKU-2']['labels_printed'], lines['SKU-2']['label_reason']) == (1, 'DETERIORADA')
+    history = client.get(f"/api/audits/{audit['id']}/history").json()
+    details = [event['details'] for event in history if event['action'] == 'ETIQUETA_IMPRESA']
+    assert len(details) == 3 and any('SKU-2: 1 etiqueta impresa en la toma; motivo: etiqueta dañada o ilegible' in item for item in details)
+
+    assert client.post(f"/api/audits/{audit['id']}/cancel", json={'reason': 'Toma de prueba de etiquetas'}).status_code == 200
+    assert client.post(url, json={'items': [{'line_id': lines['SKU-1']['id'], 'copies': 1}]}).status_code == 409

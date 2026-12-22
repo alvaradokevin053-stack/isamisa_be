@@ -18,6 +18,8 @@ from .database import Base, engine, get_db, SessionLocal
 from .dashboard import ANNULLED, router as dashboard_router, record_initial_count
 from . import models, schemas, rq_models  # noqa: F401  (rq_models registra las tablas del módulo RQ)
 from .rq import router as rq_router
+from . import plans
+from .plans import router as plans_router
 from .rq_dashboard import router as rq_dashboard_router
 from .rq_panel import router as rq_panel_router
 from .security import MODULES, hash_password, hash_session_token, serialize_permissions, verify_password
@@ -48,16 +50,33 @@ def ensure_account_activity_columns():
 
 
 
+def ensure_audit_label_columns():
+    # Etiquetas impresas durante la toma para productos sin etiqueta o con etiqueta dañada.
+    ensure_compatibility_columns("audit_lines", {
+        "labels_printed": "INTEGER NOT NULL DEFAULT 0", "label_reason": "VARCHAR(30) DEFAULT ''",
+    })
+
+
 def ensure_audit_cancellation_columns():
     # Motivo, responsable y fecha de la anulación de una toma creada por error.
     ensure_compatibility_columns("audits", {
         "cancelled_at": "DATETIME", "cancelled_by": "VARCHAR(120) DEFAULT ''", "cancel_reason": "TEXT",
     })
 
+def ensure_inventory_plan_columns():
+    # Tomas por línea de un plan de inventario parcial y la evaluación única del plan.
+    ensure_compatibility_columns("audits", {"plan_id": "INTEGER", "plan_line_id": "INTEGER", "assigned_user_id": "INTEGER"})
+    ensure_compatibility_columns("warehouse_evaluations", {"plan_id": "INTEGER"})
+    ensure_compatibility_columns("inventory_plans", {"scope": "VARCHAR(10) NOT NULL DEFAULT 'TODAS'",
+                                                     "max_parallel": "INTEGER NOT NULL DEFAULT 1"})
+
+
 Base.metadata.create_all(bind=engine)
+ensure_inventory_plan_columns()
 ensure_user_deletion_column()
 ensure_account_activity_columns()
 ensure_audit_cancellation_columns()
+ensure_audit_label_columns()
 ensure_compatibility_columns("stock_imports", {
     "is_current": "BOOLEAN", "deleted_at": "DATETIME", "deleted_by": "VARCHAR(40)",
 })
@@ -125,6 +144,7 @@ app.include_router(dashboard_router)
 app.include_router(rq_dashboard_router)
 app.include_router(rq_panel_router)
 app.include_router(rq_router)
+app.include_router(plans_router)
 
 SESSION_COOKIE = "isamisa_session"
 SESSION_HOURS = 8
@@ -228,6 +248,8 @@ def required_modules(path: str, method: str) -> tuple[str, ...] | None:
         if path.endswith("/summary") or path.endswith("/history"):
             return ("audits", "dashboard")
         return ("audits",)
+    if path == "/api/inventory-plans" or path.startswith("/api/inventory-plans/"):
+        return ("audits", "dashboard") if method == "GET" else ("audits",)
     if path == "/api/rq" or path.startswith("/api/rq/"):
         # Recepciones: gestión integral de requerimientos (RQ). Las acciones de supervisor se validan en cada endpoint.
         return ("receipts",)
@@ -867,7 +889,7 @@ def create_warehouse_evaluation(payload: dict, db: Session = Depends(get_db),
         requested_subwarehouse_id=int(payload["subwarehouse_id"]) if payload.get("subwarehouse_id") is not None else None
     except (TypeError,ValueError):
         raise HTTPException(400,"La ubicación o auditoría indicada no es válida")
-    audit=lock_audit(audit_id,db,("EVALUACION",),"La auditoría no está en la etapa de evaluación") if audit_id is not None else None
+    audit=lock_audit(audit_id,db,("EVALUACION",),"La auditoría no está en la etapa de evaluación",user=user) if audit_id is not None else None
     wh=db.get(models.Warehouse,audit.warehouse_id if audit else requested_warehouse_id)
     if not wh: raise HTTPException(404,"Almacén no encontrado")
     subid=audit.subwarehouse_id if audit else requested_subwarehouse_id
@@ -934,6 +956,10 @@ def create_audit(payload: schemas.AuditIn, db: Session = Depends(get_db),
     ).limit(1))
     if open_audit:
         raise HTTPException(409, f"Ya existe una auditoría abierta para esta ubicación: {open_audit.number}.")
+    open_plan = plans.open_plan_for(db, payload.warehouse_id, payload.subwarehouse_id or None)
+    if open_plan and payload.audit_type != "SELECTIVA":
+        raise HTTPException(409, f"La ubicación tiene un plan de inventario abierto ({open_plan.number}). "
+                                 "Continúa el plan o, entre líneas, haz solo tomas selectivas.")
     last_import = current_stock_base(db, payload.warehouse_id, payload.subwarehouse_id)
     if payload.audit_type == "GENERAL" and not last_import:
         raise HTTPException(409, "No hay una base de stock cargada para esta ubicación. Carga la data maestra antes de crear la auditoría.")
@@ -1016,6 +1042,7 @@ def cancel_audit(audit_id: int, payload: schemas.AuditCancelIn, db: Session = De
         raise HTTPException(409, "La auditoría ya está anulada.")
     if audit.status not in OPEN_AUDIT_STATUSES and user.role != "ADMIN":
         raise HTTPException(403, "Solo un administrador puede anular una auditoría cerrada.")
+    ensure_audit_gestor(audit, user)
     previous = audit.status
     audit.status = ANNULLED
     audit.cancelled_at = models.utcnow()
@@ -1023,6 +1050,7 @@ def cancel_audit(audit_id: int, payload: schemas.AuditCancelIn, db: Session = De
     audit.cancel_reason = reason
     db.add(models.AuditLog(audit_id=audit.id, actor=user.username, action="ANULAR_AUDITORIA",
                            details=f"Anulada en etapa {AUDIT_STATUS_LABELS.get(previous, previous)}. Motivo: {reason}"))
+    plans.on_tramo_annulled(db, audit, user.display_name or user.username)
     db.commit()
     db.refresh(audit)
     return audit
@@ -1050,24 +1078,34 @@ def checked_audit(audit: models.Audit | None, statuses: tuple[str, ...], message
     return audit
 
 
-def lock_audit(audit_id: int, db: Session, statuses: tuple[str, ...], message: str) -> models.Audit:
+def ensure_audit_gestor(audit: models.Audit | None, user: models.User) -> models.Audit | None:
+    """La toma de una línea de plan solo la modifica su gestor asignado o un administrador."""
+    if audit is None or user.role == "ADMIN" or not audit.assigned_user_id or audit.assigned_user_id == user.id:
+        return audit
+    raise HTTPException(403, f"La toma {audit.number} está asignada a {audit.responsible}. "
+                             "Solo ese gestor o un administrador puede modificarla.")
+
+
+def lock_audit(audit_id: int, db: Session, statuses: tuple[str, ...], message: str, *, user: models.User) -> models.Audit:
     # Every stage change and line edit locks the audit row first, so concurrent requests apply one at a time.
     begin_sqlite_write(db)
-    return checked_audit(db.get(models.Audit, audit_id, with_for_update=True), statuses, message)
+    audit = checked_audit(db.get(models.Audit, audit_id, with_for_update=True), statuses, message)
+    return ensure_audit_gestor(audit, user)
 
 
-def lock_audit_line(line_id: int, db: Session, statuses: tuple[str, ...], message: str):
+def lock_audit_line(line_id: int, db: Session, statuses: tuple[str, ...], message: str, *, user: models.User):
     begin_sqlite_write(db)
     audit_id = db.scalar(select(models.AuditLine.audit_id).where(models.AuditLine.id == line_id))
     if audit_id is None:
         raise HTTPException(404, "Línea no encontrada")
     audit = checked_audit(db.get(models.Audit, audit_id, with_for_update=True), statuses, message)
+    ensure_audit_gestor(audit, user)
     # Read the line after the audit lock so it includes edits committed while this request waited.
     return audit, db.get(models.AuditLine, line_id, with_for_update=True)
 
 
-def lock_counting_audit(audit_id: int, db: Session):
-    return lock_audit(audit_id, db, ("EN_PROCESO",), "La auditoría no está abierta para conteo.")
+def lock_counting_audit(audit_id: int, db: Session, *, user: models.User):
+    return lock_audit(audit_id, db, ("EN_PROCESO",), "La auditoría no está abierta para conteo.", user=user)
 
 
 def has_stock(quantity) -> bool:
@@ -1106,7 +1144,7 @@ def append_count_line(db, audit, product, payload, system_qty, actor, *, action=
 @app.post("/api/audits/{audit_id}/lines", response_model=schemas.AuditLineOut, status_code=201)
 def add_audit_line(audit_id: int, payload: schemas.AuditLineIn, db: Session = Depends(get_db),
                    user: models.User = Depends(require_current_user)):
-    audit = lock_counting_audit(audit_id, db)
+    audit = lock_counting_audit(audit_id, db, user=user)
     product = db.get(models.Product, payload.product_id)
     if not product:
         raise HTTPException(404, "Producto no encontrado.")
@@ -1114,6 +1152,9 @@ def add_audit_line(audit_id: int, payload: schemas.AuditLineIn, db: Session = De
     if existing:
         raise HTTPException(409, "El producto ya tiene una línea en esta auditoría.")
     system_qty = payload.system_qty
+    if plans.check_family_turn(db, audit, product.family):
+        # SKU de una línea ya cerrada del plan: su stock se contó en esa línea; aquí entra como sobrante.
+        system_qty = 0
     if system_qty is None:
         latest_import = current_stock_base(db, audit.warehouse_id, audit.subwarehouse_id)
         system_qty = 0
@@ -1133,7 +1174,8 @@ def add_audit_line(audit_id: int, payload: schemas.AuditLineIn, db: Session = De
 @app.post("/api/audits/{audit_id}/products", response_model=schemas.AuditLineOut, status_code=201)
 def register_audit_product(audit_id: int, payload: schemas.AuditProductIn, db: Session = Depends(get_db),
                            user: models.User = Depends(require_current_user)):
-    audit = lock_counting_audit(audit_id, db)
+    audit = lock_counting_audit(audit_id, db, user=user)
+    plans.check_family_turn(db, audit, payload.family)
     duplicate_message = "El SKU ya está registrado en el maestro de productos."
     if db.scalar(select(models.Product.id).where(func.lower(models.Product.code) == payload.code.lower()).limit(1)):
         raise HTTPException(409, duplicate_message)
@@ -1160,7 +1202,7 @@ def import_products(file: UploadFile = File(...), db: Session = Depends(get_db))
         wb = load_workbook(BytesIO(file.file.read()), data_only=True)
         ws = wb.active
         headers = [str(c.value or '').strip().lower() for c in ws[1]]
-        aliases = {'code':['code','codigo','código'], 'description':['description','descripcion','descripción'], 'family':['family','familia'], 'unit':['unit','unidad'], 'unit_cost':['unit_cost','costo','cost','costo unitario'], 'brand':['brand','marca'], 'model':['model','modelo'], 'serial':['serial','serie'], 'category':['category','categoria','categoría'], 'alternate_code':['alternate_code','codigo alternativo','código alternativo'], 'currency':['currency','moneda'], 'observations':['observations','observaciones']}
+        aliases = {'code':['code','codigo','código'], 'description':['description','descripcion','descripción'], 'family':['family','familia','linea','línea'], 'unit':['unit','unidad'], 'unit_cost':['unit_cost','costo','cost','costo unitario'], 'brand':['brand','marca'], 'model':['model','modelo'], 'serial':['serial','serie'], 'category':['category','categoria','categoría'], 'alternate_code':['alternate_code','codigo alternativo','código alternativo'], 'currency':['currency','moneda'], 'observations':['observations','observaciones']}
         idx = {key: next((headers.index(a) for a in names if a in headers),None) for key,names in aliases.items()}
         if idx['code'] is None or idx['description'] is None: raise ValueError('El Excel debe incluir columnas Código y Descripción.')
         added=updated=0; errors=[]; seen=set()
@@ -1189,13 +1231,41 @@ def import_products(file: UploadFile = File(...), db: Session = Depends(get_db))
         db.rollback(); raise HTTPException(400, f'No se pudo procesar el archivo: {ex}')
 
 
+LABEL_REASONS = {"SIN_ETIQUETA": "sin etiqueta", "DETERIORADA": "etiqueta dañada o ilegible",
+                 "DATOS_INCORRECTOS": "etiqueta con datos incorrectos"}
+
+
+@app.post("/api/audits/{audit_id}/labels")
+def record_audit_labels(audit_id: int, payload: schemas.AuditLabelBatch, db: Session = Depends(get_db),
+                        user: models.User = Depends(require_current_user)):
+    """Registra las etiquetas impresas en la toma: cuántas por producto y por qué (sin etiqueta, dañada, errónea)."""
+    audit = lock_audit(audit_id, db, ("EN_PROCESO", "CONCILIACION"),
+                       "Las etiquetas se registran durante el conteo o la conciliación.", user=user)
+    ids = {item.line_id for item in payload.items}
+    lines = {line.id: line for line in db.scalars(select(models.AuditLine).where(
+        models.AuditLine.audit_id == audit.id, models.AuditLine.id.in_(ids)).with_for_update())}
+    if len(lines) != len(ids):
+        raise HTTPException(404, "Algún producto no pertenece a esta toma.")
+    for item in payload.items:
+        line = lines[item.line_id]
+        line.labels_printed = (line.labels_printed or 0) + item.copies
+        line.label_reason = item.reason
+        db.add(models.AuditLog(audit_id=audit.id, audit_line_id=line.id, actor=user.username, action="ETIQUETA_IMPRESA",
+                               details=f"{line.snapshot_code}: {item.copies} {'etiqueta impresa' if item.copies == 1 else 'etiquetas impresas'} "
+                                       f"en la toma; motivo: {LABEL_REASONS[item.reason]}"))
+    db.commit()
+    return {"copies": sum(item.copies for item in payload.items),
+            "lines": [{"id": line.id, "labels_printed": line.labels_printed, "label_reason": line.label_reason}
+                      for line in lines.values()]}
+
+
 @app.post("/api/audits/{audit_id}/import-base")
 def import_audit_base(audit_id: int, file: UploadFile = File(...), db: Session = Depends(get_db),
                       user: models.User = Depends(require_current_user)):
     try:
         ws=load_workbook(BytesIO(file.file.read()),data_only=True).active
     except Exception as ex: raise HTTPException(400,f'Error en base de auditoría: {ex}')
-    lock_audit(audit_id,db,("EN_PROCESO",),'La auditoría no está abierta')
+    lock_audit(audit_id,db,("EN_PROCESO",),'La auditoría no está abierta',user=user)
     try:
         headers=[str(c.value or '').strip().lower() for c in ws[1]]
         aliases={'code':['code','codigo','código'],'description':['description','descripcion','descripción'],'family':['family','familia'],'unit':['unit','unidad'],'qty':['system_qty','cantidad sistema','cantidad','stock'],'cost':['unit_cost','costo','cost','costo unitario']}
@@ -1241,7 +1311,7 @@ def import_audit_costs(audit_id: int, file: UploadFile = File(...), db: Session 
     try:
         ws=load_workbook(BytesIO(file.file.read()),data_only=True).active
     except Exception as ex: raise HTTPException(400,f'Error al importar costos: {ex}')
-    audit=lock_audit(audit_id,db,('EN_PROCESO','CIERRE'),'Solo se pueden completar costos antes del cierre')
+    audit=lock_audit(audit_id,db,('EN_PROCESO','CIERRE'),'Solo se pueden completar costos antes del cierre',user=user)
     try:
         headers=[str(c.value or '').strip().lower() for c in ws[1]]
         codeidx=next((headers.index(x) for x in ['code','codigo','código'] if x in headers),None)
@@ -1269,7 +1339,7 @@ def import_audit_costs(audit_id: int, file: UploadFile = File(...), db: Session 
 @app.put("/api/audit-lines/{line_id}")
 def update_audit_line(line_id:int,payload:schemas.AuditLineUpdate,db:Session=Depends(get_db),
                       user:models.User=Depends(require_current_user)):
-    audit,line=lock_audit_line(line_id,db,("EN_PROCESO",),'Auditoría cerrada')
+    audit,line=lock_audit_line(line_id,db,("EN_PROCESO",),'Auditoría cerrada',user=user)
     if payload.count_confirmed and payload.physical_qty != line.system_qty:
         raise HTTPException(400, "La conformidad solo se puede marcar si el conteo coincide con el sistema.")
     reason = "" if payload.count_confirmed else payload.reason.strip()
@@ -1300,7 +1370,7 @@ def update_audit_line_reconciliation(line_id: int, payload: schemas.AuditLineRec
                                      db: Session = Depends(get_db),
                                      user: models.User = Depends(require_current_user)):
     audit, line = lock_audit_line(line_id, db, ("CONCILIACION",),
-                                  "La decisión solo se puede editar durante la conciliación")
+                                  "La decisión solo se puede editar durante la conciliación", user=user)
     if line.physical_qty is None:
         raise HTTPException(409, "No se puede conciliar un producto sin conteo físico")
 
@@ -1334,7 +1404,7 @@ def update_audit_line_reconciliation(line_id: int, payload: schemas.AuditLineRec
 @app.post("/api/audits/{audit_id}/complete-count")
 def complete_audit_count(audit_id: int, payload: schemas.AuditCountBatch, db: Session = Depends(get_db),
                          user: models.User = Depends(require_current_user)):
-    audit = lock_counting_audit(audit_id, db)
+    audit = lock_counting_audit(audit_id, db, user=user)
 
     lines = db.scalars(select(models.AuditLine).where(models.AuditLine.audit_id == audit_id)).all()
     if not lines:
@@ -1394,27 +1464,33 @@ def complete_audit_count(audit_id: int, payload: schemas.AuditCountBatch, db: Se
         db.commit()
         return {"status": audit.status, "complete": False, "lines": len(lines), "counted": counted, "pending": pending}
 
-    audit.status = "EVALUACION"
+    audit.status = "CONCILIACION" if audit.plan_id else "EVALUACION"
     db.add(models.AuditLog(audit_id=audit.id, actor=user.username, action="CONTEO_COMPLETADO",
-        details=f"Conteo completo; {len(lines)} productos pasan a evaluación de almacenes"))
+        details=count_done_detail(audit, len(lines))))
     db.commit()
     return {"status": audit.status, "complete": True, "lines": len(lines), "counted": counted, "pending": 0}
 
 @app.post("/api/audits/{audit_id}/evaluation")
 def start_audit_evaluation(audit_id: int, db: Session = Depends(get_db),
                            user: models.User = Depends(require_current_user)):
-    audit = lock_audit(audit_id, db, ("EN_PROCESO",), "La auditoría debe estar en conteo para iniciar la evaluación")
+    audit = lock_audit(audit_id, db, ("EN_PROCESO",), "La auditoría debe estar en conteo para iniciar la evaluación", user=user)
     lines = db.scalars(select(models.AuditLine).where(models.AuditLine.audit_id == audit_id)).all()
     if not lines:
         raise HTTPException(400, "La auditoría no contiene productos")
     pending = sum(line.physical_qty is None for line in lines)
     if pending:
         raise HTTPException(400, f"Faltan {pending} productos por contar")
-    audit.status = "EVALUACION"
+    audit.status = "CONCILIACION" if audit.plan_id else "EVALUACION"
     db.add(models.AuditLog(audit_id=audit.id, actor=user.username, action="CONTEO_COMPLETADO",
-        details=f"Conteo completo; {len(lines)} productos pasan a evaluación de almacenes"))
+        details=count_done_detail(audit, len(lines))))
     db.commit()
     return {"status": audit.status, "lines": len(lines)}
+
+
+def count_done_detail(audit, lines: int) -> str:
+    if audit.plan_id:
+        return f"Conteo completo; {lines} productos pasan a conciliación (la evaluación del almacén se registra al cierre del plan)"
+    return f"Conteo completo; {lines} productos pasan a evaluación de almacenes"
 
 
 def build_audit_valuation(lines):
@@ -1461,7 +1537,7 @@ def build_audit_valuation(lines):
 @app.post("/api/audits/{audit_id}/reconcile")
 def move_audit_to_reconciliation(audit_id: int, db: Session = Depends(get_db),
                                  user: models.User = Depends(require_current_user)):
-    audit = lock_audit(audit_id, db, ("EVALUACION",), "La auditoría debe completar la evaluación antes de conciliar")
+    audit = lock_audit(audit_id, db, ("EVALUACION",), "La auditoría debe completar la evaluación antes de conciliar", user=user)
     evaluation = db.scalar(select(models.WarehouseEvaluation).where(models.WarehouseEvaluation.audit_id == audit_id))
     if not evaluation:
         raise HTTPException(400, "Guarda la evaluación de almacenes antes de continuar")
@@ -1481,7 +1557,7 @@ def move_audit_to_reconciliation(audit_id: int, db: Session = Depends(get_db),
 @app.post("/api/audits/{audit_id}/prepare-close")
 def prepare_audit_close(audit_id: int, db: Session = Depends(get_db),
                         user: models.User = Depends(require_current_user)):
-    audit = lock_audit(audit_id, db, ("CONCILIACION",), "La auditoría debe estar en conciliación para preparar el cierre")
+    audit = lock_audit(audit_id, db, ("CONCILIACION",), "La auditoría debe estar en conciliación para preparar el cierre", user=user)
     lines = db.scalars(select(models.AuditLine).where(models.AuditLine.audit_id == audit_id)).all()
     if not lines:
         raise HTTPException(400, "La auditoría no contiene productos")
@@ -1498,7 +1574,7 @@ def prepare_audit_close(audit_id: int, db: Session = Depends(get_db),
 
 @app.post("/api/audits/{audit_id}/close")
 def close_audit(audit_id:int,db:Session=Depends(get_db),user:models.User=Depends(require_current_user)):
-    audit=lock_audit(audit_id,db,('CIERRE',),'La auditoría debe completar la conciliación y preparar su cierre')
+    audit=lock_audit(audit_id,db,('CIERRE',),'La auditoría debe completar la conciliación y preparar su cierre',user=user)
     lines=db.scalars(select(models.AuditLine).where(models.AuditLine.audit_id==audit_id)).all()
     if not lines: raise HTTPException(400,'La auditoría no contiene líneas')
     if any(x.physical_qty is None for x in lines): raise HTTPException(400,'Completa todos los conteos antes del cierre')
@@ -1511,6 +1587,7 @@ def close_audit(audit_id:int,db:Session=Depends(get_db),user:models.User=Depends
     audit.closed_valuation_json=json.dumps(valuation,ensure_ascii=False)
     db.add(models.AuditLog(audit_id=audit_id,actor=user.username,action='CIERRE',
         details=f"Cierre con {len(lines)} líneas; valorizado por moneda: {json.dumps(valuation['by_currency'],ensure_ascii=False)}"))
+    plans.on_tramo_closed(db, audit, user.display_name or user.username)
     db.commit()
     return {'status':'CERRADO','lines':len(lines),'valuation':valuation}
 
@@ -1873,6 +1950,7 @@ def upload_evidence(warehouse_id:int|None=None, finding_id:int|None=None, audit_
     if line and audit_id and line.audit_id != audit.id: raise HTTPException(400,"La línea no pertenece a la auditoría")
     if line and not audit: audit = db.get(models.Audit, line.audit_id, with_for_update=True)
     if audit and audit.status not in ("EN_PROCESO", "CONCILIACION"): raise HTTPException(409,"La auditoría está cerrada")
+    ensure_audit_gestor(audit, user)
     if audit:
         if warehouse_id is not None and warehouse_id != audit.warehouse_id: raise HTTPException(400,"El almacén no coincide con la auditoría")
         warehouse_id = audit.warehouse_id

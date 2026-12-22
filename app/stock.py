@@ -23,7 +23,7 @@ Subwarehouse = models.Subwarehouse
 
 STOCK_HEADERS = {
     "code": {"codigo", "code"},
-    "family": {"familia", "family"},
+    "family": {"linea", "familia", "family"},
     "description": {"descripcion", "description"},
     "unit": {"um", "unidad", "unit"},
     "quantity": {"cantidad", "stock", "qty"},
@@ -32,7 +32,7 @@ STOCK_HEADERS = {
     "location_code": {"ubicacion", "location", "nubicacion", "numeroubicacion"},
     "lot": {"lote", "lot", "batch"},
 }
-REQUIRED_HEADERS = {"code": "Código", "family": "Familia", "description": "Descripción", "unit": "U.M.",
+REQUIRED_HEADERS = {"code": "Código", "family": "Línea", "description": "Descripción", "unit": "U.M.",
                     "quantity": "Cantidad", "currency": "Moneda", "unit_cost": "Costo"}
 
 
@@ -253,8 +253,30 @@ def _lock_base(db, base_id):
     return base, warehouses[warehouse_id]
 
 
-def _editable_base(db, base_id):
+def _ensure_no_plan_counting(db, request, warehouse_id, subwarehouse_id):
+    """Con líneas de un plan en conteo, la base de la ubicación no cambia: todas se comparan contra el mismo corte.
+
+    El administrador puede cambiarla igualmente; al iniciar otra línea se avisa que el corte es distinto.
+    """
+    user = getattr(request.state, "user", None)
+    if user is not None and user.role == "ADMIN":
+        return
+    Plan, PlanLine = models.InventoryPlan, models.InventoryPlanLine
+    row = db.execute(select(Plan.number, func.count(PlanLine.id)).join(PlanLine, PlanLine.plan_id == Plan.id).where(
+        Plan.warehouse_id == warehouse_id,
+        Plan.subwarehouse_id.is_(None) if subwarehouse_id is None else Plan.subwarehouse_id == subwarehouse_id,
+        Plan.status.in_(("ABIERTO", "EVALUACION")), PlanLine.status == "EN_CONTEO",
+    ).group_by(Plan.number).limit(1)).first()
+    if row:
+        number, lines = row
+        raise HTTPException(409, f"El plan {number} tiene {lines} {'línea' if lines == 1 else 'líneas'} en conteo en esta "
+                                 "ubicación. La base de stock no se puede cambiar hasta cerrarlas, para que todas se "
+                                 "comparen contra el mismo corte.")
+
+
+def _editable_base(db, base_id, request):
     base, _ = _lock_base(db, base_id)
+    _ensure_no_plan_counting(db, request, base.warehouse_id, base.subwarehouse_id)
     current = current_stock_base(db, base.warehouse_id, base.subwarehouse_id, lock=True)
     if current is None or current.id != base.id:
         raise HTTPException(409, "La edición de SKUs está disponible en la base vigente.")
@@ -267,12 +289,16 @@ def list_stock_imports(db: Session = Depends(get_db)):
 
 
 @router.get("/overview")
-def stock_overview(warehouse_id: int | None = None, subwarehouse_id: int | None = None, db: Session = Depends(get_db)):
+def stock_overview(warehouse_id: int | None = None, subwarehouse_id: int | None = None,
+                   include_inactive: bool = False, db: Session = Depends(get_db)):
     if warehouse_id is not None:
         _validate_location(db, warehouse_id, subwarehouse_id)
     elif subwarehouse_id is not None:
         raise HTTPException(400, "Seleccione el almacén del subalmacén.")
     bases = _bases(db, warehouse_id, subwarehouse_id)
+    # Los almacenes y subalmacenes desactivados se ocultan de Data Maestra; sus bases se conservan.
+    if not include_inactive:
+        bases = [base for base in bases if base["location_active"]]
     current = [base["id"] for base in bases if base["is_current"]]
     totals, inactive = db.execute(select(
         func.count(distinct(Line.code)),
@@ -366,7 +392,7 @@ def preview_stock_import(file: UploadFile = File(...), warehouse_id: int = 0, su
 
 
 @router.post("")
-def import_stock(file: UploadFile = File(...), warehouse_id: int = 0, subwarehouse_id: int | None = None,
+def import_stock(request: Request, file: UploadFile = File(...), warehouse_id: int = 0, subwarehouse_id: int | None = None,
                  import_name: str = "", expected_current_id: int | None = None, expected_version: int | None = None,
                  db: Session = Depends(get_db)):
     lines, errors = _read_stock_file(file)
@@ -375,6 +401,7 @@ def import_stock(file: UploadFile = File(...), warehouse_id: int = 0, subwarehou
     _begin_stock_write(db)
     warehouses = _lock_warehouses(db, (warehouse_id,))
     warehouse, sub = _validate_location(db, warehouse_id, subwarehouse_id, writable=True, warehouse=warehouses.get(warehouse_id))
+    _ensure_no_plan_counting(db, request, warehouse_id, subwarehouse_id)
     current = current_stock_base(db, warehouse_id, subwarehouse_id, lock=True)
     if expected_current_id is not None and expected_current_id != (current.id if current else 0):
         raise HTTPException(409, "Cambió la base vigente. Valida el archivo otra vez antes de confirmar.")
@@ -429,6 +456,7 @@ def delete_stock_bases(payload: schemas.StockBaseDeletionIn, request: Request, d
     for warehouse_id, subwarehouse_id in locations:
         current = current_stock_base(db, warehouse_id, subwarehouse_id, lock=True)
         if current is not None and current.id in ids:
+            _ensure_no_plan_counting(db, request, warehouse_id, subwarehouse_id)
             current_bases.append(current)
     if payload.current_ids is not None:
         expected = set(payload.current_ids) & {base.id for base in active_bases}
@@ -461,9 +489,10 @@ def stock_base_detail(base_id: int, db: Session = Depends(get_db)):
 
 
 @router.post("/{base_id}/activate")
-def activate_stock_base(base_id: int, db: Session = Depends(get_db)):
+def activate_stock_base(base_id: int, request: Request, db: Session = Depends(get_db)):
     base, warehouse = _lock_base(db, base_id)
     _validate_location(db, base.warehouse_id, base.subwarehouse_id, writable=True, warehouse=warehouse)
+    _ensure_no_plan_counting(db, request, base.warehouse_id, base.subwarehouse_id)
     if not db.scalar(select(Line.id).where(Line.stock_import_id == base_id, Line.deleted_at.is_(None)).limit(1).with_for_update()):
         raise HTTPException(409, "La base debe tener al menos una línea para activarse.")
     _set_current(db, base.warehouse_id, base.subwarehouse_id, base_id)
@@ -472,8 +501,8 @@ def activate_stock_base(base_id: int, db: Session = Depends(get_db)):
 
 
 @router.post("/{base_id}/lines", status_code=201)
-def add_stock_line(base_id: int, payload: schemas.StockLineIn, db: Session = Depends(get_db)):
-    _editable_base(db, base_id)
+def add_stock_line(base_id: int, payload: schemas.StockLineIn, request: Request, db: Session = Depends(get_db)):
+    _editable_base(db, base_id, request)
     product = db.get(Product, payload.product_id)
     if product is None:
         raise HTTPException(404, "SKU no encontrado en el maestro de productos.")
@@ -497,8 +526,8 @@ def add_stock_line(base_id: int, payload: schemas.StockLineIn, db: Session = Dep
 
 
 @router.delete("/{base_id}/lines/{line_id}", status_code=204)
-def delete_stock_line(base_id: int, line_id: int, db: Session = Depends(get_db)):
-    _editable_base(db, base_id)
+def delete_stock_line(base_id: int, line_id: int, request: Request, db: Session = Depends(get_db)):
+    _editable_base(db, base_id, request)
     line = db.get(Line, line_id, with_for_update=True)
     if line is None or line.stock_import_id != base_id:
         raise HTTPException(404, "Línea de stock no encontrada en esta base.")
@@ -508,8 +537,8 @@ def delete_stock_line(base_id: int, line_id: int, db: Session = Depends(get_db))
 
 
 @router.delete("/{base_id}/lines/{line_id}/sku")
-def remove_stock_sku(base_id: int, line_id: int, db: Session = Depends(get_db)):
-    _editable_base(db, base_id)
+def remove_stock_sku(base_id: int, line_id: int, request: Request, db: Session = Depends(get_db)):
+    _editable_base(db, base_id, request)
     line = db.get(Line, line_id, with_for_update=True)
     if line is None or line.stock_import_id != base_id:
         raise HTTPException(404, "SKU no encontrado en esta base.")
