@@ -2,13 +2,15 @@
 
 Una ubicación se cuenta línea por línea (familia de producto) siguiendo un orden sugerido. Hasta
 `max_parallel` líneas pueden estar en conteo a la vez, cada una asignada a un gestor distinto: solo ese gestor
-(o un administrador) modifica su toma, y cada gestor tiene una sola línea abierta. Cada línea se cuenta con una
+(o un administrador) modifica su toma, y cada gestor tiene una sola línea abierta. Un gestor continúa el plan
+abriendo la siguiente línea cuando no queda ninguna en conteo; abrir otra línea en paralelo, delegar o reasignar
+líneas y cambiar el límite es solo de administradores y supervisores. Cada línea se cuenta con una
 toma propia (tipo PARCIAL) que sigue el flujo conteo → conciliación → cierre; la evaluación del almacén se
 registra una sola vez, al final del plan.
 
 Para evitar cruces, mientras haya líneas en conteo no se cambia la base de stock de la ubicación (ver
 stock.py), un SKU de otra línea en conteo se rechaza indicando su gestor y no se inicia una línea que comparte
-ubicaciones (racks, pasillos) con otra en conteo: el administrador puede forzarlo escribiendo el motivo. El administrador puede realizar
+ubicaciones (racks, pasillos) con otra en conteo: un administrador o supervisor puede forzarlo escribiendo el motivo. El administrador puede realizar
 cualquier acción: contar o cerrar cualquier línea, asignar o reasignar gestores y cambiar el límite.
 
 Modalidades de plazo: todas son un ciclo con fecha de inicio y fin.
@@ -76,6 +78,11 @@ def current_user(request: Request) -> models.User:
     return user
 
 
+def supervises(user: models.User) -> bool:
+    """Administradores y supervisores: abren líneas en paralelo, delegan líneas y cambian el límite."""
+    return user.role in ("ADMIN", "SUPERVISOR")
+
+
 def actor_name(user: models.User) -> str:
     return user.display_name or user.username
 
@@ -107,6 +114,7 @@ def log(db, plan, action, details="", actor=SYSTEM, line=None):
 
 
 # ---------- Universo: familias con SKU con stock en la base vigente ----------
+
 
 def stock_universe(db: Session, warehouse_id: int, subwarehouse_id: int | None):
     """Familias de la base de stock vigente con sus SKU con stock y su valor por moneda."""
@@ -411,6 +419,9 @@ def check_family_turn(db, audit, family) -> bool:
 # ---------- Serialización ----------
 
 def line_values(line) -> dict:
+    """Valorizado de la línea por moneda. Una línea sin stock no tiene valor: ni programado ni cubierto."""
+    if line.status == "SIN_STOCK":
+        return {}
     try:
         return {key: float(value) for key, value in json.loads(line.values_json or "{}").items()}
     except (TypeError, ValueError):
@@ -515,6 +526,14 @@ def serialize(db, plan, today=None, *, detail=True):
             values=[dict(currency=currency, total=round(total, 2), done=round(done_values[currency], 2),
                          pct=pct(done_values[currency], total)) for currency, total in totals.most_common()],
             counted=counted, exact=exact, eri=pct(exact, counted),
+            lines_closed=len(closed), lines_counting=len(counting),
+            lines_pending=sum(line.status == "PENDIENTE" for line in lines),
+            lines_without_stock=sum(line.status == "SIN_STOCK" for line in lines),
+            lines_uncounted=sum(line.status in ("INCONCLUSA", "NO_CONTADA") for line in lines),
+            # Tocadas: líneas que ya se empezaron a contar (en conteo, cerradas o inconclusas).
+            lines_touched=sum(line.status in ("EN_CONTEO", "CERRADA", "INCONCLUSA") for line in lines),
+            segments=[dict(id=line.id, position=line.position, family=line.family, status=line.status)
+                      for line in lines],
         ),
         max_parallel=parallel, slots_free=max(0, parallel - len(counting)),
         active_lines=[active(line) for line in counting],
@@ -604,8 +623,10 @@ class StartIn(BaseModel):
     # Sin línea: la siguiente pendiente del orden. Sin gestor: quien inicia la línea.
     line_id: Optional[int] = None
     assignee_id: Optional[int] = None
-    # Solo administrador: inicia la línea aunque comparta ubicaciones con otra en conteo.
+    # Solo administrador o supervisor: inicia la línea aunque comparta ubicaciones con otra en conteo.
     force_reason: str = Field(default="", max_length=500)
+    # Solo administrador o supervisor: con el límite lleno, lo amplía en uno para abrir otra línea en paralelo.
+    extend: bool = False
 
 
 class AssignIn(BaseModel):
@@ -614,6 +635,13 @@ class AssignIn(BaseModel):
 
 class ParallelIn(BaseModel):
     max_parallel: int = Field(ge=1, le=MAX_PARALLEL)
+
+
+class AddLineIn(BaseModel):
+    family: str = Field(min_length=1, max_length=200)
+    # FINAL: al final del orden. SIGUIENTE: antes de la primera línea pendiente.
+    placement: Literal["FINAL", "SIGUIENTE"] = "FINAL"
+    reason: str = Field(default="", max_length=500)
 
 
 class ReasonIn(BaseModel):
@@ -700,6 +728,8 @@ def create_plan(payload: PlanIn, request: Request, db: Session = Depends(get_db)
         if not sub.active:
             raise HTTPException(409, "El subalmacén está desactivado.")
     sub_id = payload.subwarehouse_id or None
+    if payload.max_parallel > 1 and not supervises(user):
+        raise HTTPException(403, "Solo un administrador o supervisor puede crear un plan con líneas en paralelo.")
     existing = open_plan_for(db, warehouse.id, sub_id)
     if existing:
         raise HTTPException(409, f"Ya existe un plan abierto para esta ubicación: {existing.number}.")
@@ -767,12 +797,13 @@ def ensure_product(db, code, stock_line):
 def start_next_line(plan_id: int, request: Request, payload: Optional[StartIn] = None, db: Session = Depends(get_db)):
     """Inicia una línea con su gestor. Hasta `max_parallel` líneas en conteo a la vez, una por gestor.
 
-    Sin `line_id` se inicia la siguiente pendiente del orden. Solo un administrador asigna una línea a otro
-    usuario o a un gestor que ya tiene otra línea abierta.
+    Sin `line_id` se inicia la siguiente pendiente del orden. Con una línea en conteo, solo un administrador o
+    supervisor abre otra en paralelo; también son los únicos que delegan una línea a otro gestor. Con `extend`
+    amplían en uno el límite de líneas en paralelo para abrirla.
     """
     user = current_user(request)
     payload = payload or StartIn()
-    admin = user.role == "ADMIN"
+    admin = supervises(user)
     plan = locked_plan(db, plan_id)
     today = lima_today()
     sync_plan(db, plan, today)
@@ -787,14 +818,27 @@ def start_next_line(plan_id: int, request: Request, payload: Optional[StartIn] =
     lines = plan_lines(db, plan.id)
     counting = counting_lines(lines)
     parallel = plan.max_parallel or 1
+    if counting and not admin:
+        names = ", ".join(line.family for line in counting)
+        raise HTTPException(403, f"{'La línea' if len(counting) == 1 else 'Las líneas'} {names} "
+                                 f"{'está' if len(counting) == 1 else 'están'} en conteo. Al cerrarla podrás iniciar la "
+                                 "siguiente; abrir otra en paralelo es de un administrador o supervisor.")
+    extended = None
     if len(counting) >= parallel:
-        if parallel == 1:
-            raise HTTPException(409, f"La línea {counting[0].family} está en conteo. Ciérrala antes de iniciar la siguiente.")
-        raise HTTPException(409, f"Ya hay {len(counting)} líneas en conteo, el máximo de este plan. "
-                                 "Cierra una o pide a un administrador que amplíe el límite.")
+        if payload.extend and parallel < MAX_PARALLEL:
+            extended = (parallel, parallel + 1)
+            parallel += 1
+        elif payload.extend:
+            raise HTTPException(409, f"El plan ya cuenta {MAX_PARALLEL} líneas a la vez, el máximo permitido.")
+        elif parallel == 1:
+            raise HTTPException(409, f"La línea {counting[0].family} está en conteo. Ciérrala antes de iniciar la siguiente"
+                                     " o abre otra línea en paralelo.")
+        else:
+            raise HTTPException(409, f"Ya hay {len(counting)} líneas en conteo, el máximo de este plan. "
+                                     "Cierra una o amplía el límite.")
     assignee_id = payload.assignee_id or user.id
     if assignee_id != user.id and not admin:
-        raise HTTPException(403, "Solo un administrador puede asignar una línea a otro gestor.")
+        raise HTTPException(403, "Solo un administrador o supervisor puede delegar una línea a otro gestor.")
     gestor = gestor_or_error(db, assignee_id)
     busy = gestor_open_audit(db, gestor.id)
     if busy and not admin:
@@ -807,8 +851,11 @@ def start_next_line(plan_id: int, request: Request, payload: Optional[StartIn] =
         raise HTTPException(409, "No hay una base de stock vigente para esta ubicación.")
     actor = actor_name(user)
     known = {family_key(line.family) for line in lines}
+    # Solo una base de stock cargada después de crear el plan agrega familias nuevas. Con la misma base, una familia
+    # desconocida solo puede venir de un cambio de línea de un SKU, que corrige la base y el maestro sin abrir líneas.
+    fresh_base = as_utc(base.imported_at) > as_utc(plan.created_at)
     for key, entry in sorted(families.items(), key=lambda item: -universe_value(item[1])):
-        if key not in known and plan.scope != "SELECCION":
+        if key not in known and plan.scope != "SELECCION" and fresh_base:
             line = models.InventoryPlanLine(plan_id=plan.id, family=entry["family"], position=len(lines) + 1,
                                             origin="AGREGADA", sku_count=len(entry["skus"]), values_json=values_json(entry))
             db.add(line)
@@ -818,7 +865,7 @@ def start_next_line(plan_id: int, request: Request, payload: Optional[StartIn] =
                 actor=actor, line=line)
 
     def without_stock(line):
-        line.status, line.closed_at, line.sku_count = "SIN_STOCK", models.utcnow(), 0
+        line.status, line.closed_at, line.sku_count, line.values_json = "SIN_STOCK", models.utcnow(), 0, "{}"
         log(db, plan, "LINEA_SIN_STOCK", f"{line.family}: sin SKU con stock al llegar su turno.", actor=actor, line=line)
 
     taken = active_locations(db, lines)
@@ -874,10 +921,10 @@ def start_next_line(plan_id: int, request: Request, payload: Optional[StartIn] =
         reason = " ".join(payload.force_reason.split())
         if not admin:
             db.commit()
-            raise HTTPException(409, message + " Espera a que se cierre esa línea o pide a un administrador que autorice el inicio.")
+            raise HTTPException(409, message + " Espera a que se cierre esa línea o pide a un administrador o supervisor que autorice el inicio.")
         if len(reason) < 10:
             db.commit()
-            raise HTTPException(409, message + " Como administrador puedes iniciarla igual indicando el motivo.")
+            raise HTTPException(409, message + " Puedes iniciarla igual indicando el motivo.")
     if not chosen:
         sync_plan(db, plan, today)
         db.commit()
@@ -908,6 +955,13 @@ def start_next_line(plan_id: int, request: Request, payload: Optional[StartIn] =
                                 snapshot_family=stock_line.family, snapshot_unit=stock_line.unit,
                                 snapshot_unit_cost=stock_line.unit_cost, snapshot_currency=stock_line.currency,
                                 location_code=stock_line.location_code or "", lot=stock_line.lot or ""))
+    if extended:
+        plan.max_parallel = extended[1]
+        log(db, plan, "LIMITE_PARALELO", f"Líneas en paralelo: {extended[0]} → {extended[1]}, para abrir {chosen.family}.",
+            actor=actor)
+    if counting:
+        log(db, plan, "LINEA_PARALELA", f"{chosen.family} se abre en paralelo con "
+            f"{', '.join(line.family for line in counting)}.", actor=actor, line=chosen)
     chosen.status, chosen.audit_id, chosen.started_at = "EN_CONTEO", audit.id, models.utcnow()
     chosen.closed_at, chosen.counted, chosen.exact = None, 0, 0
     chosen.sku_count, chosen.values_json = len(entry["skus"]), values_json(entry)
@@ -926,10 +980,10 @@ def start_next_line(plan_id: int, request: Request, payload: Optional[StartIn] =
 
 @router.post("/{plan_id}/lines/{line_id}/assign")
 def assign_line(plan_id: int, line_id: int, payload: AssignIn, request: Request, db: Session = Depends(get_db)):
-    """Reasigna la toma de una línea en conteo a otro gestor (administrador)."""
+    """Reasigna la toma de una línea en conteo a otro gestor (administrador o supervisor)."""
     user = current_user(request)
-    if user.role != "ADMIN":
-        raise HTTPException(403, "Solo un administrador puede reasignar una línea.")
+    if not supervises(user):
+        raise HTTPException(403, "Solo un administrador o supervisor puede reasignar una línea.")
     plan = locked_plan(db, plan_id)
     line = next((item for item in plan_lines(db, plan.id) if item.id == line_id), None)
     if not line:
@@ -949,10 +1003,10 @@ def assign_line(plan_id: int, line_id: int, payload: AssignIn, request: Request,
 
 @router.post("/{plan_id}/parallel")
 def set_parallel(plan_id: int, payload: ParallelIn, request: Request, db: Session = Depends(get_db)):
-    """Cambia cuántas líneas pueden contarse a la vez (administrador). Las líneas ya en conteo siguen."""
+    """Cambia cuántas líneas pueden contarse a la vez (administrador o supervisor). Las líneas ya en conteo siguen."""
     user = current_user(request)
-    if user.role != "ADMIN":
-        raise HTTPException(403, "Solo un administrador puede cambiar las líneas en paralelo.")
+    if not supervises(user):
+        raise HTTPException(403, "Solo un administrador o supervisor puede cambiar las líneas en paralelo.")
     plan = locked_plan(db, plan_id)
     if plan.status not in OPEN_PLAN:
         raise HTTPException(409, "El plan está cerrado o anulado.")
@@ -961,6 +1015,50 @@ def set_parallel(plan_id: int, payload: ParallelIn, request: Request, db: Sessio
     log(db, plan, "LIMITE_PARALELO", f"Líneas en paralelo: {previous} → {payload.max_parallel}.", actor=actor_name(user))
     db.commit()
     return serialize(db, plan)
+
+
+@router.post("/{plan_id}/lines")
+def add_line(plan_id: int, payload: AddLineIn, request: Request, db: Session = Depends(get_db)):
+    """Agrega a un plan en curso una línea de la base de stock vigente que no estaba en el plan (administrador o
+    supervisor), al final del orden o como la siguiente, con motivo. Un plan en evaluación vuelve a estar en curso."""
+    user = current_user(request)
+    if not supervises(user):
+        raise HTTPException(403, "Solo un administrador o supervisor puede agregar líneas a un plan en curso.")
+    plan = locked_plan(db, plan_id)
+    today = lima_today()
+    if sync_plan(db, plan, today):
+        db.commit()
+        plan = locked_plan(db, plan_id)
+    if plan.status not in OPEN_PLAN:
+        raise HTTPException(409, "El plan está cerrado o anulado.")
+    if today > plan.end_date:
+        raise HTTPException(409, "El plazo del plan venció: no se pueden agregar líneas.")
+    reason = clean_reason(payload.reason, what="el motivo para agregar la línea")
+    lines = plan_lines(db, plan.id)
+    key = family_key(payload.family)
+    existing = next((line for line in lines if family_key(line.family) == key), None)
+    if existing:
+        raise HTTPException(409, f"La línea {existing.family} ya está en el plan (posición {existing.position}).")
+    base, families = stock_universe(db, plan.warehouse_id, plan.subwarehouse_id)
+    entry = families.get(key)
+    if not base or not entry:
+        raise HTTPException(409, f"La línea {family_name(payload.family)} no tiene SKU con stock en la base vigente de esta ubicación.")
+    line = models.InventoryPlanLine(plan_id=plan.id, family=entry["family"], position=len(lines) + 1, origin="AGREGADA",
+                                    sku_count=len(entry["skus"]), values_json=values_json(entry))
+    db.add(line)
+    db.flush()
+    slot = len(lines)
+    if payload.placement == "SIGUIENTE":
+        slot = next((index for index, item in enumerate(lines) if item.status == "PENDIENTE"), len(lines))
+    lines.insert(slot, line)
+    renumber(lines)
+    reopened = plan.status == "EVALUACION"
+    plan.status = "ABIERTO"
+    where = "como la siguiente del orden" if payload.placement == "SIGUIENTE" else "al final del orden"
+    log(db, plan, "LINEA_AGREGADA", f"{line.family}: {len(entry['skus'])} SKU con stock; se agrega {where}"
+        f"{' y el plan vuelve a estar en curso' if reopened else ''}. Motivo: {reason}", actor=actor_name(user), line=line)
+    db.commit()
+    return serialize(db, plan, today)
 
 
 @router.post("/{plan_id}/lines/{line_id}/postpone")

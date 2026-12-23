@@ -11,8 +11,8 @@ from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from .database import get_db
-from .models import (Audit, AuditLine, AuditLog, InventoryPlanLine, Product, StockImport, StockLine, Subwarehouse,
-                     Warehouse)
+from .models import (Audit, AuditLine, AuditLog, InventoryPlan, InventoryPlanLine, Product, StockImport, StockLine,
+                     Subwarehouse, Warehouse)
 from .stock import current_stock_ids
 
 
@@ -222,6 +222,18 @@ def plan_rolling(entries, lines, families):
     return current, previous
 
 
+def plan_coverage(db, plan_id):
+    """Avance del plan de una ubicación contada por líneas: el Dashboard 360° la suma a medida que cierran."""
+    plan = db.get(InventoryPlan, plan_id) if plan_id else None
+    if not plan:
+        return None
+    statuses = list(db.scalars(select(InventoryPlanLine.status).where(InventoryPlanLine.plan_id == plan.id)))
+    total = sum(status != "SIN_STOCK" for status in statuses)
+    closed = statuses.count("CERRADA")
+    return dict(id=plan.id, number=plan.number, status=plan.status, lines_total=total, lines_closed=closed,
+                lines_counting=statuses.count("EN_CONTEO"), complete=bool(total) and closed == total)
+
+
 def money_list(totals):
     return [dict(currency=currency, value=round(value, 2)) for currency, value in sorted(totals.items())]
 
@@ -367,7 +379,8 @@ def management_dashboard(
                         if not descriptions.get(row.code):
                             descriptions[row.code] = row.description or ""
             locations.append(dict(**info(latest), metrics=current, previous=prior, previous_id=None,
-                                  rolling=dict(families=len(rolling), audits=sorted(a.id for a in rolling.values()))))
+                                  rolling=dict(families=len(rolling), audits=sorted(a.id for a in rolling.values())),
+                                  plan=plan_coverage(db, latest.plan_id)))
             continue
         previous_candidates = history_audits[history_audits.index(latest) + 1:] if audit_id is not None else entries[entries.index(latest) + 1:]
         previous = next((a for a in previous_candidates if (a.warehouse_id, a.subwarehouse_id) == location

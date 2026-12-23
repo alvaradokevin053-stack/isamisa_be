@@ -1757,3 +1757,70 @@ def test_labels_printed_during_the_count_are_recorded_per_product(client):
 
     assert client.post(f"/api/audits/{audit['id']}/cancel", json={'reason': 'Toma de prueba de etiquetas'}).status_code == 200
     assert client.post(url, json={'items': [{'line_id': lines['SKU-1']['id'], 'copies': 1}]}).status_code == 409
+
+
+def test_label_prints_the_location_typed_in_the_count_and_records_it_on_the_line(client):
+    warehouse = client.post('/api/warehouses', json={'name': 'Central'}).json()
+    headers = ['Código', 'Línea', 'Descripción', 'U.M.', 'Cantidad', 'Moneda', 'Costo', 'Ubicación']
+    assert client.post('/api/stock-imports', params={'warehouse_id': warehouse['id']}, files={'file': excel(headers, [
+        ['SKU-1', 'Abarrotes', 'Arroz', 'KG', 5, 'PEN', 2, ''],
+        ['SKU-2', 'Abarrotes', 'Azúcar', 'KG', 3, 'PEN', 3, 'R-02']])}).status_code == 200
+    audit = client.post('/api/audits', json={'warehouse_id': warehouse['id'], 'period': '2026-12', 'responsible': 'Kevin'}).json()
+    lines = {line['snapshot_code']: line for line in client.get(f"/api/audits/{audit['id']}/lines").json()}
+    url = f"/api/audits/{audit['id']}/labels"
+
+    # La ubicación escrita en el conteo va en la etiqueta y queda como la ubicación del producto, sin pulsar Guardar.
+    printed = client.post(url, json={'items': [{'line_id': lines['SKU-1']['id'], 'copies': 2, 'location_code': '  A-01   N2 '},
+                                               {'line_id': lines['SKU-2']['id'], 'copies': 1}]})
+    assert printed.status_code == 200, printed.text
+    assert {line['id']: line['location_code'] for line in printed.json()['lines']} == {
+        lines['SKU-1']['id']: 'A-01 N2', lines['SKU-2']['id']: 'R-02'}
+    lines = {line['snapshot_code']: line for line in client.get(f"/api/audits/{audit['id']}/lines").json()}
+    assert lines['SKU-1']['location_code'] == 'A-01 N2' and lines['SKU-2']['location_code'] == 'R-02'
+    history = client.get(f"/api/audits/{audit['id']}/history").json()
+    assert any(event['action'] == 'ACTUALIZAR_UBICACION' and 'sin registrar → A-01 N2' in event['details'] for event in history)
+    assert any(event['action'] == 'ETIQUETA_IMPRESA' and event['details'].endswith('; ubicación A-01 N2') for event in history)
+    long_location = client.post(url, json={'items': [{'line_id': lines['SKU-1']['id'], 'copies': 1, 'location_code': 'X' * 81}]})
+    assert long_location.status_code == 422
+
+
+def test_sku_changes_line_in_the_same_stock_base_and_lists_every_line_of_the_database(client):
+    warehouse = client.post('/api/warehouses', json={'name': 'Central'}).json()
+    headers = ['Código', 'Línea', 'Descripción', 'U.M.', 'Cantidad', 'Moneda', 'Costo', 'Ubicación']
+    rows = [['SKU-1', 'Abarrotes', 'Gaseosa', 'UND', 5, 'PEN', 2, 'R-01'],
+            ['SKU-1', 'Abarrotes', 'Gaseosa', 'UND', 2, 'PEN', 2, 'R-09'],
+            ['SKU-2', 'Abarrotes', 'Azúcar', 'KG', 3, 'PEN', 3, 'R-02'],
+            ['SKU-3', 'Bebidas', 'Agua', 'UND', 4, 'PEN', 1, 'R-03']]
+    imported = client.post('/api/stock-imports', params={'warehouse_id': warehouse['id']}, files={'file': excel(headers, rows)})
+    assert imported.status_code == 200, imported.text
+    base_id = imported.json()['import_id']
+    # Una línea que solo está en el maestro de productos también es una línea registrada.
+    assert client.post('/api/products', json={'code': 'JUG-1', 'description': 'Pelota', 'family': 'Juguetes'}).status_code == 201
+    audit = client.post('/api/audits', json={'warehouse_id': warehouse['id'], 'period': '2026-12', 'responsible': 'Kevin'}).json()
+    soda = next(line for line in client.get(f"/api/audits/{audit['id']}/lines").json() if line['snapshot_code'] == 'SKU-1')
+
+    options = client.get(f"/api/audit-lines/{soda['id']}/families").json()
+    assert options['plan'] is False and options['current'] == 'Abarrotes'
+    assert [(item['family'], item['skus'], item['effect']) for item in options['options']] == [
+        ('Bebidas', 1, 'RECLASIFICAR'), ('Juguetes', 0, 'RECLASIFICAR')]
+
+    url = f"/api/audit-lines/{soda['id']}/family"
+    assert client.post(url, json={'family': 'Abarrotes', 'reason': 'Prueba de motivo'}).status_code == 400
+    assert client.post(url, json={'family': 'Inexistente', 'reason': 'Línea que no existe'}).status_code == 404
+    assert client.post(url, json={'family': 'Bebidas', 'reason': 'mal'}).status_code == 422
+    changed = client.post(url, json={'family': ' bebidas ', 'reason': 'Gaseosa clasificada como abarrote en el ERP'})
+    assert changed.status_code == 200, changed.text
+    assert changed.json()['effect'] == 'RECLASIFICAR' and changed.json()['stock_rows'] == 2
+    assert changed.json()['line']['snapshot_family'] == 'Bebidas'
+
+    # La línea cambia en la misma base de stock del almacén: no se crea otra versión.
+    assert [base['id'] for base in client.get('/api/stock-imports').json()] == [base_id]
+    stock = client.get(f'/api/stock-imports/{base_id}/lines').json()
+    stock = stock['lines'] if isinstance(stock, dict) else stock
+    assert sorted((line['code'], line['family']) for line in stock) == [
+        ('SKU-1', 'Bebidas'), ('SKU-1', 'Bebidas'), ('SKU-2', 'Abarrotes'), ('SKU-3', 'Bebidas')]
+    product = next(item for item in client.get('/api/products').json() if item['code'] == 'SKU-1')
+    assert product['family'] == 'Bebidas'
+    history = client.get(f"/api/audits/{audit['id']}/history").json()
+    assert any(event['action'] == 'CAMBIAR_LINEA' and 'SKU-1: línea Abarrotes → Bebidas. Motivo: Gaseosa clasificada' in event['details']
+               and 'Base de stock vigente actualizada (2 registros)' in event['details'] for event in history)

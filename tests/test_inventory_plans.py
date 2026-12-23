@@ -332,9 +332,9 @@ def test_plan_with_selected_lines_counts_only_those_lines_in_the_chosen_order():
     assert get_plan(client, plan)["status"] == "EVALUACION"
 
 
-def add_user(username, permissions='["audits","dashboard"]'):
+def add_user(username, permissions='["audits","dashboard"]', role="USUARIO"):
     with SessionLocal() as db:
-        user = models.User(username=username, display_name=username.title(), role="USUARIO",
+        user = models.User(username=username, display_name=username.title(), role=role,
                            password_hash=hash_password(PASSWORD), permissions_json=permissions,
                            active=True, must_change_password=False)
         db.add(user)
@@ -355,16 +355,18 @@ def test_parallel_lines_each_with_its_own_gestor_and_no_crossings():
     plan = create_plan(admin, warehouse_id, max_parallel=2)
     assert plan["max_parallel"] == 2 and plan["slots_free"] == 2
 
-    # Cada usuario inicia su propia línea; solo un administrador asigna líneas a otros.
+    # Un usuario inicia su propia línea; solo un administrador o supervisor delega líneas a otros.
     url = f"/api/inventory-plans/{plan['id']}/start"
     assert first.post(url, json={"assignee_id": second_id}).status_code == 403
     mine = first.post(url, json={})
     assert mine.status_code == 200, mine.text
     first_audit = mine.json()["audit"]
     assert first_audit["assigned_user_id"] == user_id("PLANUSER") and first_audit["responsible"] == "Planuser"
-    busy = first.post(url, json={})
-    assert busy.status_code == 409 and first_audit["number"] in busy.json()["detail"]
-    theirs = second.post(url, json={})
+    # Con una línea en conteo, otra en paralelo solo la abre un administrador o supervisor, aunque haya cupo.
+    for client in (first, second):
+        busy = client.post(url, json={})
+        assert busy.status_code == 403 and "supervisor" in busy.json()["detail"]
+    theirs = admin.post(url, json={"assignee_id": second_id})
     assert theirs.status_code == 200, theirs.text
     second_audit = theirs.json()["audit"]
     plan = get_plan(admin, plan)
@@ -414,7 +416,7 @@ def test_parallel_lines_each_with_its_own_gestor_and_no_crossings():
     assert chosen.json()["audit"]["responsible"] == "Gestor2"
     assert admin.post(url, json={"line_id": cables["id"]}).status_code == 409
     events = [event["action"] for event in get_plan(admin, plan)["events"]]
-    assert {"LINEA_REASIGNADA", "LIMITE_PARALELO"} <= set(events)
+    assert {"LINEA_REASIGNADA", "LIMITE_PARALELO", "LINEA_PARALELA"} <= set(events)
 
 
 def test_expiry_resolves_each_parallel_line_on_its_own():
@@ -458,14 +460,16 @@ def test_lines_sharing_locations_are_not_counted_in_parallel_unless_an_admin_aut
     crossing = plan["conflicts"][str(bombas["id"])][0]
     assert (crossing["family"], crossing["assignee_name"], crossing["locations"]) == ("Aceros", "Planuser", ["R-02"])
     assert str(cables["id"]) not in plan["conflicts"]
-    second = login("GESTOR2").post(url, json={})
+    second = admin.post(url, json={"assignee_id": user_id("GESTOR2")})
     assert second.status_code == 200, second.text
     assert next(line["family"] for line in second.json()["plan"]["lines"] if line["audit_id"] == second.json()["audit"]["id"]) == "Cables"
 
-    # Un usuario no puede iniciar la línea con cruces; el administrador solo con motivo, y queda en la bitácora.
-    denied = login("GESTOR3").post(url, json={"line_id": bombas["id"]})
+    # Un usuario no abre líneas en paralelo; un supervisor o administrador abre la línea con cruces solo con motivo,
+    # y queda en la bitácora.
+    assert login("GESTOR3").post(url, json={"line_id": bombas["id"]}).status_code == 403
+    add_user("SUPER1", role="SUPERVISOR")
+    denied = login("SUPER1").post(url, json={"line_id": bombas["id"], "assignee_id": user_id("GESTOR3")})
     assert denied.status_code == 409 and "R-02" in denied.json()["detail"] and "Aceros (Planuser)" in denied.json()["detail"]
-    assert login("GESTOR3").post(url, json={}).status_code == 409
     no_reason = admin.post(url, json={"line_id": bombas["id"], "force_reason": "corto"})
     assert no_reason.status_code == 409 and "motivo" in no_reason.json()["detail"]
     forced = admin.post(url, json={"line_id": bombas["id"], "assignee_id": user_id("GESTOR3"),
@@ -484,3 +488,240 @@ def test_without_locations_in_the_stock_base_crossings_cannot_be_detected():
     plan = get_plan(admin, plan)
     assert plan["locations_known"] is False and plan["conflicts"] == {}
     assert plan["suggested_line_id"] == plan["lines"][1]["id"]
+
+
+def base_families():
+    with SessionLocal() as db:
+        base = db.query(models.StockImport).filter_by(is_current=True).one()
+        return base.id, {line.code: line.family for line in db.query(models.StockLine).filter_by(stock_import_id=base.id)}
+
+
+def line_totals(client, plan):
+    return {line["family"]: (line["status"], line["sku_count"], line["values"]) for line in get_plan(client, plan)["lines"]}
+
+
+def test_misclassified_sku_leaves_the_line_toma_and_only_changes_the_master_data():
+    admin = login()
+    warehouse_id = load_stock(STOCK + [("A-3", "Aceros", 5, 10, "PEN")])
+    with SessionLocal() as db:
+        db.add(models.Product(code="D-1", family="Drones", description="Dron"))  # línea solo en el maestro
+        db.commit()
+    base_id, _ = base_families()
+    second = login("PLANUSER")
+    plan = create_plan(admin, warehouse_id, max_parallel=2)
+    steel = start(admin, plan)["audit"]
+    pumps = admin.post(f"/api/inventory-plans/{plan['id']}/start", json={"assignee_id": user_id("PLANUSER")})
+    assert pumps.status_code == 200, pumps.text
+    pumps = pumps.json()["audit"]
+    steel_lines = {line["snapshot_code"]: line for line in admin.get(f"/api/audits/{steel['id']}/lines").json()}
+    assert line_totals(admin, plan) == {"Aceros": ("EN_CONTEO", 3, {"PEN": 870.0}), "Bombas": ("EN_CONTEO", 1, {"USD": 60.0}),
+                                        "Cables": ("PENDIENTE", 2, {"PEN": 45.0})}
+
+    # Aparecen todas las líneas de la base de datos; en todas el SKU solo sale de la toma.
+    options = {item["family"]: item["effect"] for item in admin.get(f"/api/audit-lines/{steel_lines['A-2']['id']}/families").json()["options"]}
+    assert options == {"Bombas": "SALIR", "Cables": "SALIR", "Drones": "SALIR"}
+
+    # A una línea en conteo: sale de esta toma (con su conteo descartado) y no entra a la toma de esa línea.
+    assert admin.put(f"/api/audit-lines/{steel_lines['A-2']['id']}",
+                     json={"physical_qty": 3, "reason": "", "condition": "NORMAL", "notes": ""}).status_code == 200
+    moved = admin.post(f"/api/audit-lines/{steel_lines['A-2']['id']}/family", json={"family": "Bombas", "reason": "Es una bomba, no un acero"})
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["effect"] == "SALIR" and moved.json()["line"] is None and moved.json()["audit_annulled"] is False
+    assert [line["snapshot_code"] for line in second.get(f"/api/audits/{pumps['id']}/lines").json()] == ["B-1"]
+    assert not any(event["action"] == "RECIBIR_SKU" for event in second.get(f"/api/audits/{pumps['id']}/history").json())
+
+    # A una línea que no está en el plan: el plan no crea una línea nueva.
+    added = admin.post(f"/api/audit-lines/{steel_lines['A-3']['id']}/family", json={"family": "Drones", "reason": "Repuesto de dron"})
+    assert added.status_code == 200, added.text
+    assert added.json()["effect"] == "SALIR" and added.json()["line"] is None
+    assert [line["snapshot_code"] for line in admin.get(f"/api/audits/{steel['id']}/lines").json()] == ["A-1"]
+
+    # Solo la línea que se cuenta descuenta los SKU y su valorizado; las demás líneas del plan no cambian.
+    assert line_totals(admin, plan) == {"Aceros": ("EN_CONTEO", 1, {"PEN": 500.0}), "Bombas": ("EN_CONTEO", 1, {"USD": 60.0}),
+                                        "Cables": ("PENDIENTE", 2, {"PEN": 45.0})}
+
+    # El último SKU de una toma: la toma se anula y su línea queda cerrada sin stock (no hay nada que contar).
+    pump_line = second.get(f"/api/audits/{pumps['id']}/lines").json()[0]
+    last = second.post(f"/api/audit-lines/{pump_line['id']}/family", json={"family": "Cables", "reason": "Cable mal cargado como bomba"})
+    assert last.status_code == 200, last.text
+    assert last.json()["effect"] == "SALIR" and last.json()["audit_annulled"] is True
+    assert next(item for item in second.get("/api/audits").json() if item["id"] == pumps["id"])["status"] == "ANULADO"
+    assert line_totals(admin, plan) == {"Aceros": ("EN_CONTEO", 1, {"PEN": 500.0}), "Bombas": ("SIN_STOCK", 0, {}),
+                                        "Cables": ("PENDIENTE", 2, {"PEN": 45.0})}
+
+    # La línea cambió solo en la misma base vigente (no hay una base nueva) y en el maestro.
+    assert base_families() == (base_id, {"A-1": "Aceros", "A-2": "Bombas", "A-3": "Drones", "B-1": "Cables",
+                                         "C-1": "Cables", "C-2": "Cables", "Z-0": "Cables"})
+    with SessionLocal() as db:
+        assert db.query(models.StockImport).count() == 1
+        assert db.query(models.Product).filter_by(code="B-1").one().family == "Cables"
+
+    # Una línea pendiente arma su toma desde la base al iniciar su turno, así que ya trae el SKU corregido.
+    close_tramo(admin, steel["id"])
+    cables = start(admin, plan)["audit"]
+    counted = {line["snapshot_code"]: (line["snapshot_family"], line["system_qty"])
+               for line in admin.get(f"/api/audits/{cables['id']}/lines").json()}
+    assert counted == {"B-1": ("Cables", 2), "C-1": ("Cables", 6), "C-2": ("Cables", 3)}
+    events = [event["action"] for event in get_plan(admin, plan)["events"]]
+    assert events.count("SKU_RECLASIFICADO") == 3 and "LINEA_SIN_STOCK" in events and "LINEA_AGREGADA" not in events
+    assert sorted(line["family"] for line in get_plan(admin, plan)["lines"]) == ["Aceros", "Bombas", "Cables"]
+
+
+def test_progress_counts_every_line_and_a_supervisor_opens_and_delegates_parallel_lines():
+    admin = login()
+    warehouse_id = load_stock()
+    add_user("SUPER1", role="SUPERVISOR")
+    supervisor, user = login("SUPER1"), login("PLANUSER")
+    base = dict(warehouse_id=warehouse_id, modality="DIAS", days=5, responsible="Kevin")
+    assert user.post("/api/inventory-plans", json=base | {"max_parallel": 2}).status_code == 403
+    plan = create_plan(user, warehouse_id)
+    progress = plan["progress"]
+    assert [segment["family"] for segment in progress["segments"]] == ["Aceros", "Bombas", "Cables"]
+    assert (progress["lines_pending"], progress["lines_touched"], progress["lines_counting"]) == (3, 0, 0)
+
+    url = f"/api/inventory-plans/{plan['id']}/start"
+    first = user.post(url, json={})
+    assert first.status_code == 200, first.text
+    # El límite es una línea: el supervisor la amplía al abrir otra en paralelo y la delega a un gestor.
+    assert supervisor.post(url, json={}).status_code == 409
+    opened = supervisor.post(url, json={"extend": True, "assignee_id": user_id("PLANADMIN")})
+    assert opened.status_code == 200, opened.text
+    result = opened.json()["plan"]
+    assert result["max_parallel"] == 2 and opened.json()["audit"]["responsible"] == "Planadmin"
+    progress = result["progress"]
+    assert [segment["status"] for segment in progress["segments"]] == ["EN_CONTEO", "EN_CONTEO", "PENDIENTE"]
+    assert (progress["lines_counting"], progress["lines_touched"], progress["lines_pending"]) == (2, 2, 1)
+    reassign = f"/api/inventory-plans/{plan['id']}/lines/{result['active_lines'][1]['id']}/assign"
+    assert supervisor.post(reassign, json={"assignee_id": user_id("SUPER1")}).status_code == 200
+    assert supervisor.post(f"/api/inventory-plans/{plan['id']}/parallel", json={"max_parallel": 3}).status_code == 200
+
+    # Al cerrar su línea, el gestor no abre otra mientras siga una en conteo; al cerrarse todas, continúa.
+    close_tramo(user, first.json()["audit"]["id"])
+    assert user.post(url, json={}).status_code == 403
+    close_tramo(supervisor, opened.json()["audit"]["id"])
+    progress = get_plan(user, plan)["progress"]
+    assert (progress["lines_closed"], progress["lines_touched"], progress["lines_pending"]) == (2, 2, 1)
+    assert user.post(url, json={}).status_code == 200
+    events = [event["action"] for event in get_plan(admin, plan)["events"]]
+    assert events.count("LIMITE_PARALELO") == 2 and "LINEA_PARALELA" in events
+
+
+def test_supervisor_adds_a_base_line_to_a_running_plan_at_the_end_or_as_the_next_one():
+    admin = login()
+    warehouse_id = load_stock(STOCK + [("D-1", "Drenes", 5, 2, "PEN"), ("E-1", "Ejes", 1, 100, "USD")])
+    add_user("SUPER1", role="SUPERVISOR")
+    supervisor = login("SUPER1")
+    plan = create_plan(admin, warehouse_id, scope="SELECCION", families=["Cables", "Bombas"])
+    url = f"/api/inventory-plans/{plan['id']}/lines"
+    body = {"family": "drenes", "reason": "Faltaba en el plan del almacén"}
+    assert login("PLANUSER").post(url, json=body).status_code == 403
+    assert supervisor.post(url, json=body | {"reason": "corto"}).status_code == 422
+    assert supervisor.post(url, json=body | {"family": "Cables"}).status_code == 409
+    assert supervisor.post(url, json=body | {"family": "Inexistente"}).status_code == 409
+
+    added = supervisor.post(url, json=body)
+    assert added.status_code == 200, added.text
+    lines = added.json()["lines"]
+    assert [(line["family"], line["origin"]) for line in lines] == [
+        ("Cables", "PLAN"), ("Bombas", "PLAN"), ("Drenes", "AGREGADA")]
+    assert added.json()["progress"]["lines_total"] == 3 and added.json()["progress"]["skus_total"] == 4
+
+    # Con Cables en conteo, «como la siguiente» queda antes de la primera pendiente.
+    cables = start(admin, plan)["audit"]
+    nxt = supervisor.post(url, json={"family": "Ejes", "placement": "SIGUIENTE", "reason": "Prioridad por auditoría externa"})
+    assert nxt.status_code == 200, nxt.text
+    assert [line["family"] for line in nxt.json()["lines"]] == ["Cables", "Ejes", "Bombas", "Drenes"]
+    close_tramo(admin, cables["id"])
+    assert next(line["family"] for line in start(admin, plan)["plan"]["lines"] if line["status"] == "EN_CONTEO") == "Ejes"
+    events = [event for event in get_plan(admin, plan)["events"] if event["action"] == "LINEA_AGREGADA"]
+    assert len(events) == 2 and "Motivo: Prioridad por auditoría externa" in events[0]["details"]
+
+
+def test_adding_a_line_reopens_a_plan_waiting_for_its_evaluation():
+    admin = login()
+    warehouse_id = load_stock()
+    plan = create_plan(admin, warehouse_id, scope="SELECCION", families=["Bombas"])
+    close_tramo(admin, start(admin, plan)["audit"]["id"])
+    assert get_plan(admin, plan)["status"] == "EVALUACION"
+    added = admin.post(f"/api/inventory-plans/{plan['id']}/lines", json={"family": "Cables", "reason": "Se decidió incluir cables"})
+    assert added.status_code == 200, added.text
+    assert added.json()["status"] == "ABIERTO" and statuses(added.json())[-1] == ("Cables", "PENDIENTE")
+    assert "vuelve a estar en curso" in added.json()["events"][0]["details"]
+
+
+def test_general_inventory_consolidates_closed_lines_progressively():
+    admin = login()
+    warehouse_id = load_stock()
+    plan = create_plan(admin, warehouse_id)
+    url = f"/api/inventory-plans/{plan['id']}/consolidated"
+    empty = admin.get(url).json()
+    assert empty["totals"]["counted"] == 0 and empty["scope"]["lines_closed"] == 0 and not empty["scope"]["complete"]
+
+    # Aceros se cierra con un sobrante de 1 unidad de A-1 (costo 50); Bombas queda en conteo; Cables, pendiente.
+    steel = start(admin, plan)["audit"]
+    close_tramo(admin, steel["id"], exact=False)
+    start(admin, plan)
+    report = admin.get(url).json()
+    assert report["plan"]["number"] == plan["number"]
+    assert (report["totals"]["counted"], report["totals"]["exact"], report["totals"]["over"]) == (2, 1, 1)
+    assert report["totals"]["eri"] == 50
+    pen = next(row for row in report["totals"]["money"] if row["currency"] == "PEN")
+    assert pen["surplus"] == 50 and pen["shortage"] == 0 and pen["net"] == 50
+    scope = report["scope"]
+    assert (scope["lines_total"], scope["lines_closed"], scope["lines_counting"], scope["lines_missing"]) == (3, 1, 1, 1)
+    assert scope["sku_closed"] == 2 and scope["sku_planned"] == 5 and scope["sku_pct"] == 40
+    assert scope["first_cutoff"] and not scope["complete"]
+    by_family = {line["family"]: line for line in report["lines"]}
+    assert by_family["Aceros"]["official"] and by_family["Aceros"]["metrics"]["eri"] == 50
+    assert by_family["Aceros"]["cutoff"] and by_family["Aceros"]["audit_number"] == steel["number"]
+    assert not by_family["Bombas"]["official"] and by_family["Bombas"]["metrics"]["counted"] == 0
+    assert by_family["Cables"]["metrics"] is None
+    assert [group["currency"] for group in report["differences"]] == ["PEN"] and report["differences_total"] == 1
+    pen_group = report["differences"][0]
+    assert (pen_group["total"], pen_group["surpluses"], pen_group["surplus"], pen_group["net"]) == (1, 1, 50, 50)
+    top = pen_group["items"][0]
+    assert (top["code"], top["difference"], top["value"], top["line_family"]) == ("A-1", 1, 50, "Aceros")
+    items = admin.get(url, params={"items": True}).json()["items"]
+    assert sorted(item["code"] for item in items) == ["A-1", "A-2"] and items[0]["audit_number"] == steel["number"]
+
+    # El Dashboard 360° suma la ubicación por líneas e indica el avance del plan.
+    location = admin.get("/api/dashboard/management", params={"warehouse_id": warehouse_id}).json()["locations"][0]
+    assert location["plan"]["number"] == plan["number"]
+    assert (location["plan"]["lines_total"], location["plan"]["lines_closed"], location["plan"]["lines_counting"]) == (3, 1, 1)
+
+
+def test_a_line_left_without_stock_adds_no_value_to_the_plan_or_the_general_inventory():
+    admin = login()
+    warehouse_id = load_stock()
+    plan = create_plan(admin, warehouse_id)
+    assert [line["family"] for line in plan["lines"]] == ["Aceros", "Bombas", "Cables"]
+    # Bombas (la única línea en USD) se queda sin stock antes de su turno.
+    load_stock([row for row in STOCK if row[1] != "Bombas"])
+    close_tramo(admin, start(admin, plan)["audit"]["id"])
+    started = start(admin, plan)
+    assert statuses(started["plan"])[1] == ("Bombas", "SIN_STOCK")
+    close_tramo(admin, started["audit"]["id"])
+
+    progress = get_plan(admin, plan)["progress"]
+    assert [row["currency"] for row in progress["values"]] == ["PEN"] and progress["values"][0]["pct"] == 100
+    report = admin.get(f"/api/inventory-plans/{plan['id']}/consolidated").json()
+    assert report["scope"]["complete"] and report["scope"]["sku_pct"] == 100
+    assert [(row["currency"], row["pct"]) for row in report["scope"]["values"]] == [("PEN", 100)]
+
+
+def test_differences_are_listed_per_currency_without_mixing_amounts():
+    from app.plan_report import differences_by_currency
+    item = lambda code, currency, difference, value: dict(code=code, currency=currency, difference=difference, value=value)
+    groups = differences_by_currency([
+        item("P-1", "PEN", -2, -349.4), item("U-1", "USD", 3, 979.17), item("P-2", "PEN", 1, 1200.0),
+        item("P-3", "PEN", -1, -280.29), item("N-1", "PEN", -7, None), item("N-2", "USD", 2, None)], ["PEN", "USD"])
+    # Las monedas siguen el orden del plan, sin comparar montos entre ellas; los SKU sin costo, al final y por cantidad.
+    assert [group["currency"] for group in groups] == ["PEN", "USD", None]
+    pen, usd, no_cost = groups
+    assert [row["code"] for row in pen["items"]] == ["P-2", "P-1", "P-3"]
+    assert (pen["shortages"], pen["surpluses"], pen["shortage"], pen["surplus"], pen["net"]) == (2, 1, 629.69, 1200.0, 570.31)
+    assert (usd["total"], usd["net"]) == (1, 979.17)
+    assert [row["code"] for row in no_cost["items"]] == ["N-1", "N-2"] and no_cost["net"] is None
+    # Aunque USD tenga más valor en diferencias, el orden lo da el plan; sin orden, alfabético.
+    assert [group["currency"] for group in differences_by_currency([item("U", "USD", 1, 9999.0), item("P", "PEN", 1, 1.0)], ["PEN", "USD"])] == ["PEN", "USD"]
+    assert [group["currency"] for group in differences_by_currency([item("U", "USD", 1, 9999.0), item("P", "PEN", 1, 1.0)])] == ["PEN", "USD"]

@@ -289,3 +289,70 @@ def test_annul_and_priority_require_permissions():
     assert sup.post(f"/api/rq/{rq['id']}/annul", json={"reason": "Duplicado"}).status_code == 403
     assert admin.post(f"/api/rq/{rq['id']}/annul", json={"reason": "Documento emitido por error"}).json()["status"] == "ANULADO"
     assert oper.post(f"/api/rq/{rq['id']}/process").status_code == 409
+
+
+def rq_workbook(number="1"):
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["Tipo documento", "Serie", "Correlativo", "Almacén origen", "Almacén destino", "Prioridad",
+                  "Ítem", "Código", "Descripción", "UM", "Cantidad"])
+    sheet.append(["GR", "T009", number, "1001", "1002", "NORMAL", 1, "000125", "Filtro de aceite", "UND", 5])
+    content = BytesIO()
+    book.save(content)
+    return content.getvalue()
+
+
+def uploaded(folder):
+    from app.rq_common import UPLOADS
+    path = UPLOADS / folder
+    return sorted(item.name for item in path.iterdir()) if path.is_dir() else []
+
+
+def test_excel_preview_is_temporary_and_only_a_confirmed_import_keeps_its_file():
+    from app import rq_models
+    from app.rq_common import UPLOADS
+    assert "gi_isamisa_rq_uploads_" in str(UPLOADS)  # las pruebas no escriben en rq_uploads/
+    client, other = login("OPER1"), login("OPER2")
+    before = uploaded("imports")
+
+    # Previsualizar varias veces no acumula archivos ni registros: queda solo la última vista previa del usuario.
+    for _ in range(3):
+        preview = client.post("/api/rq/imports/preview", files={"file": ("rq.xlsx", rq_workbook())})
+        assert preview.status_code == 200, preview.text
+    preview = preview.json()
+    assert preview["expires_at"]
+    theirs = other.post("/api/rq/imports/preview", files={"file": ("rq.xlsx", rq_workbook("2"))}).json()
+    assert len(uploaded("tmp")) == 2 and uploaded("imports") == before
+    with SessionLocal() as db:
+        assert db.query(rq_models.RqImport).count() == 2
+    assert client.get("/api/rq/imports").json() == []  # el historial no muestra vistas previas
+
+    # Descartar borra el archivo temporal y su registro; descartar otra vez no falla.
+    assert other.post(f"/api/rq/imports/{theirs['import_id']}/discard").json() == {"ok": True}
+    assert other.post(f"/api/rq/imports/{theirs['import_id']}/discard").status_code == 200
+    assert len(uploaded("tmp")) == 1
+
+    # Confirmar guarda el Excel como respaldo de la carga y deja la carpeta temporal vacía.
+    confirmed = client.post(f"/api/rq/imports/{preview['import_id']}/confirm", json={})
+    assert confirmed.status_code == 200, confirmed.text
+    assert len(confirmed.json()["created"]) == 1
+    assert uploaded("tmp") == [] and len(uploaded("imports")) == len(before) + 1
+    history = client.get("/api/rq/imports").json()
+    assert [(row["id"], row["status"]) for row in history] == [(preview["import_id"], "CONFIRMADA")]
+    assert client.get(f"/api/rq/imports/{preview['import_id']}/file").status_code == 200
+
+
+def test_forgotten_excel_previews_expire():
+    from app import rq_models
+    from app.rq import PREVIEW_TTL
+    client, other = login("OPER1"), login("OPER2")
+    old = client.post("/api/rq/imports/preview", files={"file": ("rq.xlsx", rq_workbook())}).json()
+    with SessionLocal() as db:
+        record = db.get(rq_models.RqImport, old["import_id"])
+        record.created_at = record.created_at - PREVIEW_TTL - PREVIEW_TTL
+        db.commit()
+    # Cualquier nueva vista previa limpia las vencidas, aunque sean de otro usuario.
+    other.post("/api/rq/imports/preview", files={"file": ("rq.xlsx", rq_workbook("2"))})
+    assert len(uploaded("tmp")) == 1
+    expired = client.post(f"/api/rq/imports/{old['import_id']}/confirm", json={})
+    assert expired.status_code == 404

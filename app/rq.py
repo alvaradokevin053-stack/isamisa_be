@@ -413,6 +413,43 @@ def scan_document(payload: ScanIn, request: Request, db: Session = Depends(get_d
                        "Completa los datos del documento para registrarlo (no se infieren datos ausentes)."}
 
 
+# La vista previa es temporal: el Excel va a una carpeta temporal y solo pasa a imports/ al confirmar. Previsualizar
+# varias veces no acumula archivos: cada usuario tiene a lo sumo una vista previa abierta y las olvidadas se borran.
+PREVIEW_FOLDER = "tmp"
+PREVIEW_TTL = timedelta(hours=2)
+
+
+def _remove_upload(stored_path: str):
+    path = (UPLOADS / stored_path).resolve() if stored_path else None
+    if path and str(path).startswith(str(UPLOADS.resolve())) and path.is_file():
+        path.unlink(missing_ok=True)
+
+
+def _drop_preview(db: Session, record: m.RqImport):
+    """Borra una vista previa sin confirmar: su archivo temporal y su registro (no la referencia ningún RQ)."""
+    _remove_upload(record.stored_path)
+    db.delete(record)
+
+
+def purge_previews(db: Session, *, owner: str | None = None):
+    """Borra las vistas previas del usuario `owner` y las de cualquiera con más de PREVIEW_TTL, y los temporales huérfanos."""
+    limit = now() - PREVIEW_TTL
+    for record in db.scalars(select(m.RqImport).where(m.RqImport.status == "VISTA_PREVIA",
+                                                     m.RqImport.stored_path.like(f"{PREVIEW_FOLDER}%"))):
+        created = record.created_at if record.created_at.tzinfo else record.created_at.replace(tzinfo=timezone.utc)
+        if record.created_by == owner or created < limit:
+            _drop_preview(db, record)
+    folder = UPLOADS / PREVIEW_FOLDER
+    if folder.is_dir():
+        known = {path.replace("\\", "/") for path in db.scalars(select(m.RqImport.stored_path).where(
+            m.RqImport.stored_path.like(f"{PREVIEW_FOLDER}%")))}
+        for path in folder.iterdir():
+            relative = f"{PREVIEW_FOLDER}/{path.name}"
+            age = now() - datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+            if path.is_file() and relative not in known and age > PREVIEW_TTL:
+                path.unlink(missing_ok=True)
+
+
 @router.post("/imports/preview")
 async def import_preview(request: Request, file: UploadFile = File(...), db: Session = Depends(get_db)):
     user = current_user(request)
@@ -422,7 +459,9 @@ async def import_preview(request: Request, file: UploadFile = File(...), db: Ses
     if len(content) > 15 * 1024 * 1024:
         raise HTTPException(422, "El archivo supera 15 MB.")
     evaluation = evaluate_workbook(db, content)
-    stored = store_upload(content, file.filename or "carga.xlsx")
+    # Una nueva vista previa reemplaza a la anterior del mismo usuario.
+    purge_previews(db, owner=actor(user))
+    stored = store_upload(content, file.filename or "carga.xlsx", folder=PREVIEW_FOLDER)
     record = m.RqImport(filename=file.filename or "", stored_path=stored, total_rows=evaluation["total_rows"],
                         documents_ok=sum(1 for doc in evaluation["documents"] if not doc["errors"]),
                         documents_rejected=sum(1 for doc in evaluation["documents"] if doc["errors"]),
@@ -430,8 +469,14 @@ async def import_preview(request: Request, file: UploadFile = File(...), db: Ses
                                            for error in doc["errors"]] + evaluation["structure_errors"]),
                         created_by=actor(user))
     db.add(record)
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        _remove_upload(stored)
+        raise
     return {"import_id": record.id, "filename": record.filename, "total_rows": evaluation["total_rows"],
+            "expires_at": iso(record.created_at + PREVIEW_TTL if record.created_at.tzinfo
+                              else record.created_at.replace(tzinfo=timezone.utc) + PREVIEW_TTL),
             "structure_errors": evaluation["structure_errors"],
             "documents": [{key: value for key, value in doc.items() if key != "_doc"} for doc in evaluation["documents"]]}
 
@@ -446,7 +491,10 @@ def import_confirm(import_id: int, request: Request, payload: dict = Body(defaul
     if record.status != "VISTA_PREVIA":
         raise HTTPException(409, "Esta carga ya fue confirmada o descartada.")
     excluded = set(payload.get("exclude") or [])
-    content = (UPLOADS / record.stored_path).read_bytes()
+    preview_path = UPLOADS / record.stored_path
+    if not preview_path.is_file():
+        raise HTTPException(410, "La vista previa expiró. Vuelve a subir el Excel.")
+    content = preview_path.read_bytes()
     evaluation = evaluate_workbook(db, content)
     created, linked, rejected = [], [], []
     for item in evaluation["documents"]:
@@ -476,6 +524,10 @@ def import_confirm(import_id: int, request: Request, payload: dict = Body(defaul
             db.rollback()
             rejected.append({"document": item["label"], "message": "Registrado por otro usuario durante la carga."})
     record = db.get(m.RqImport, import_id)
+    # Al confirmar, el Excel deja de ser temporal y se guarda como respaldo de la carga.
+    if record.stored_path.replace("\\", "/").startswith(f"{PREVIEW_FOLDER}/"):
+        record.stored_path = store_upload(content, record.filename or "carga.xlsx")
+        _remove_upload(str(preview_path.relative_to(UPLOADS)))
     record.status, record.confirmed_at = "CONFIRMADA", now()
     record.documents_ok, record.documents_rejected = len(created) + len(linked), len(rejected)
     record.errors_json = dumps(rejected + loads(record.errors_json, []))
@@ -488,16 +540,19 @@ def import_confirm(import_id: int, request: Request, payload: dict = Body(defaul
 def import_discard(import_id: int, request: Request, db: Session = Depends(get_db)):
     current_user(request)
     record = db.get(m.RqImport, import_id)
-    if record is None or record.status != "VISTA_PREVIA":
+    if record is None:
+        return {"ok": True}  # Ya se había descartado o expiró.
+    if record.status != "VISTA_PREVIA":
         raise HTTPException(409, "La carga no está en vista previa.")
-    record.status = "DESCARTADA"
+    _drop_preview(db, record)
     db.commit()
     return {"ok": True}
 
 
 @router.get("/imports")
 def list_imports(db: Session = Depends(get_db)):
-    rows = db.scalars(select(m.RqImport).order_by(m.RqImport.id.desc()).limit(50))
+    # El historial muestra las cargas confirmadas: las vistas previas son temporales.
+    rows = db.scalars(select(m.RqImport).where(m.RqImport.status != "VISTA_PREVIA").order_by(m.RqImport.id.desc()).limit(50))
     return [{"id": row.id, "filename": row.filename, "status": row.status, "total_rows": row.total_rows,
              "documents_ok": row.documents_ok, "documents_rejected": row.documents_rejected,
              "errors": loads(row.errors_json, [])[:200], "created_by": row.created_by,
@@ -509,7 +564,10 @@ def import_file(import_id: int, db: Session = Depends(get_db)):
     record = db.get(m.RqImport, import_id)
     if record is None:
         raise HTTPException(404, "La carga no existe.")
-    return FileResponse(UPLOADS / record.stored_path, filename=record.filename or "carga.xlsx")
+    path = UPLOADS / record.stored_path
+    if not record.stored_path or not path.is_file():
+        raise HTTPException(404, "El archivo de esta carga no se conserva.")
+    return FileResponse(path, filename=record.filename or "carga.xlsx")
 
 
 # ================================================================ consulta

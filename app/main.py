@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select, func, delete, update, case, and_, or_, inspect
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from io import BytesIO
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path, PureWindowsPath
 from datetime import date, datetime, time, timedelta, timezone
 import math
@@ -20,6 +20,7 @@ from . import models, schemas, rq_models  # noqa: F401  (rq_models registra las 
 from .rq import router as rq_router
 from . import plans
 from .plans import router as plans_router
+from .plan_report import router as plan_report_router
 from .rq_dashboard import router as rq_dashboard_router
 from .rq_panel import router as rq_panel_router
 from .security import MODULES, hash_password, hash_session_token, serialize_permissions, verify_password
@@ -145,6 +146,7 @@ app.include_router(rq_dashboard_router)
 app.include_router(rq_panel_router)
 app.include_router(rq_router)
 app.include_router(plans_router)
+app.include_router(plan_report_router)
 
 SESSION_COOKIE = "isamisa_session"
 SESSION_HOURS = 8
@@ -1250,13 +1252,185 @@ def record_audit_labels(audit_id: int, payload: schemas.AuditLabelBatch, db: Ses
         line = lines[item.line_id]
         line.labels_printed = (line.labels_printed or 0) + item.copies
         line.label_reason = item.reason
+        location = " ".join((item.location_code or "").split())
+        # La ubicación impresa queda como la ubicación del producto en la toma: etiqueta y conteo dicen lo mismo.
+        if location and audit.status == "EN_PROCESO" and location != (line.location_code or ""):
+            db.add(models.AuditLog(audit_id=audit.id, audit_line_id=line.id, actor=user.username, action="ACTUALIZAR_UBICACION",
+                                   details=f"{line.snapshot_code}: ubicación {line.location_code or 'sin registrar'} → {location} "
+                                           "(al imprimir su etiqueta)"))
+            line.location_code = location
         db.add(models.AuditLog(audit_id=audit.id, audit_line_id=line.id, actor=user.username, action="ETIQUETA_IMPRESA",
                                details=f"{line.snapshot_code}: {item.copies} {'etiqueta impresa' if item.copies == 1 else 'etiquetas impresas'} "
-                                       f"en la toma; motivo: {LABEL_REASONS[item.reason]}"))
+                                       f"en la toma; motivo: {LABEL_REASONS[item.reason]}"
+                                       f"{f'; ubicación {location}' if location else ''}"))
     db.commit()
     return {"copies": sum(item.copies for item in payload.items),
-            "lines": [{"id": line.id, "labels_printed": line.labels_printed, "label_reason": line.label_reason}
-                      for line in lines.values()]}
+            "lines": [{"id": line.id, "labels_printed": line.labels_printed, "label_reason": line.label_reason,
+                       "location_code": line.location_code} for line in lines.values()]}
+
+
+# ---------- Cambio de línea (familia) de un SKU mal clasificado ----------
+
+def line_out(line: models.AuditLine) -> dict:
+    result = schemas.AuditLineOut.model_validate(line).model_dump()
+    result["difference"] = None if line.physical_qty is None else line.physical_qty - line.system_qty
+    result["eri"] = None if line.physical_qty is None else (100 if line.physical_qty == line.system_qty else 0)
+    return result
+
+
+def database_families(db: Session, audit: models.Audit) -> dict[str, str]:
+    """Todas las líneas registradas: maestro de productos, base de stock vigente de la ubicación, plan y toma."""
+    base = current_stock_base(db, audit.warehouse_id, audit.subwarehouse_id)
+    sources = [select(models.Product.family).distinct(),
+               select(models.AuditLine.snapshot_family).where(models.AuditLine.audit_id == audit.id).distinct()]
+    if base:
+        sources.append(select(models.StockLine.family).where(models.StockLine.stock_import_id == base.id,
+                                                             models.StockLine.deleted_at.is_(None)).distinct())
+    if audit.plan_id:
+        sources.append(select(models.InventoryPlanLine.family).where(models.InventoryPlanLine.plan_id == audit.plan_id))
+    names = {}
+    for source in sources:
+        for family in db.scalars(source):
+            name = " ".join(str(family or "").split())
+            if name:
+                names.setdefault(plans.family_key(name), name)
+    return names
+
+
+def family_options(db: Session, audit: models.Audit, current: str) -> list[dict]:
+    """Líneas a las que puede pasar un SKU de la toma y qué le pasa al SKU en cada una.
+
+    En una toma general o selectiva el SKU se queda en la toma con su nueva línea. En la toma de una línea de plan
+    (inventario por línea) el SKU sale de la toma, porque ya no pertenece a la línea que se está contando. En ambos
+    casos solo se corrige la línea en la base de stock vigente y en el maestro: el plan no abre, mueve ni suma nada en
+    otras líneas.
+    """
+    current_key = plans.family_key(current)
+    own = db.get(models.InventoryPlanLine, audit.plan_line_id) if audit.plan_line_id else None
+    counts = Counter(plans.family_key(line.snapshot_family) for line in db.scalars(
+        select(models.AuditLine).where(models.AuditLine.audit_id == audit.id)))
+    options = []
+    for key, name in sorted(database_families(db, audit).items(), key=lambda item: item[1].casefold()):
+        if key == current_key or (own and key == plans.family_key(own.family)):
+            continue
+        if audit.plan_id:
+            options.append(dict(family=name, effect="SALIR", skus=0,
+                                note="Sale de esta toma; su línea solo se corrige en la base de stock y en el maestro."))
+        else:
+            options.append(dict(family=name, effect="RECLASIFICAR", skus=counts.get(key, 0),
+                                note=f"{counts[key]} SKU de esta línea en la toma." if counts.get(key)
+                                else "Sin SKU de esta línea en la toma."))
+    return options
+
+
+def shift_plan_line(line: models.InventoryPlanLine | None, audit_line: models.AuditLine, sign: int):
+    """Suma (+1) o resta (-1) el SKU a la cantidad de SKU y al valorizado de una línea del plan."""
+    if line is None:
+        return
+    line.sku_count = max(0, (line.sku_count or 0) + sign)
+    cost = audit_line.snapshot_unit_cost
+    if cost is None or not math.isfinite(cost):
+        return
+    values = plans.line_values(line)
+    currency = (audit_line.snapshot_currency or "PEN").strip().upper() or "PEN"
+    values[currency] = values.get(currency, 0.0) + sign * float(audit_line.system_qty or 0) * float(cost)
+    line.values_json = json.dumps({key: round(value, 2) for key, value in sorted(values.items()) if abs(value) >= 0.005})
+
+
+def update_stock_family(db: Session, audit: models.Audit, code: str, family: str) -> int:
+    """Cambia la línea del SKU en la base de stock vigente de la ubicación, en la misma base (no crea otra)."""
+    base = current_stock_base(db, audit.warehouse_id, audit.subwarehouse_id, lock=True)
+    if not base:
+        return 0
+    return db.execute(update(models.StockLine).where(
+        models.StockLine.stock_import_id == base.id, models.StockLine.code == code,
+        models.StockLine.deleted_at.is_(None)).values(family=family)).rowcount or 0
+
+
+@app.get("/api/audit-lines/{line_id}/families")
+def audit_line_families(line_id: int, db: Session = Depends(get_db)):
+    line = db.get(models.AuditLine, line_id)
+    if not line:
+        raise HTTPException(404, "Línea no encontrada")
+    audit = db.get(models.Audit, line.audit_id)
+    return {"plan": bool(audit.plan_id), "current": line.snapshot_family or "",
+            "options": family_options(db, audit, line.snapshot_family)}
+
+
+@app.post("/api/audit-lines/{line_id}/family")
+def change_audit_line_family(line_id: int, payload: schemas.AuditLineFamilyChange, db: Session = Depends(get_db),
+                             user: models.User = Depends(require_current_user)):
+    """Pasa un SKU mal clasificado a otra línea registrada.
+
+    La línea se cambia solo en la base de stock vigente del almacén (en la misma base) y en el maestro de productos.
+    En la toma de una línea de plan el SKU además sale de la toma y la línea que se cuenta descuenta su SKU y su
+    valorizado; el plan no crea líneas ni toma el SKU en otra línea o toma.
+    """
+    audit, line = lock_audit_line(line_id, db, ("EN_PROCESO",), "El SKU solo cambia de línea durante el conteo.", user=user)
+    reason = " ".join(payload.reason.split())
+    if len(reason) < 5:
+        raise HTTPException(422, "Describe el motivo del cambio de línea (al menos 5 caracteres).")
+    requested = plans.family_key(payload.family)
+    current = line.snapshot_family or ""
+    if requested == plans.family_key(current):
+        raise HTTPException(400, f"El SKU ya pertenece a la línea {plans.family_name(current)}.")
+    option = next((item for item in family_options(db, audit, current) if plans.family_key(item["family"]) == requested), None)
+    if not option:
+        raise HTTPException(404, "Elige una de las líneas registradas en la base de datos.")
+    effect, target_family, code = option["effect"], option["family"], line.snapshot_code
+
+    # La línea se corrige en la misma base de stock del almacén y en el maestro de productos.
+    stock_rows = update_stock_family(db, audit, code, target_family)
+    product = db.get(models.Product, line.product_id)
+    if product:
+        product.family = target_family
+    trace = (f"{code}: línea {plans.family_name(current)} → {target_family}. Motivo: {reason}. "
+             + (f"Base de stock vigente actualizada ({stock_rows} {'registro' if stock_rows == 1 else 'registros'})."
+                if stock_rows else "El SKU no figura en la base de stock vigente."))
+
+    if effect == "RECLASIFICAR":
+        line.snapshot_family = target_family
+        db.add(models.AuditLog(audit_id=audit.id, audit_line_id=line.id, actor=user.username, action="CAMBIAR_LINEA",
+                               details=trace))
+        db.commit()
+        db.refresh(line)
+        return {"effect": effect, "line": line_out(line), "stock_rows": stock_rows,
+                "message": f"{code} pasó a la línea {target_family}."}
+
+    # Inventario por línea: el SKU deja la toma y la línea que se cuenta descuenta su SKU y su valorizado.
+    plan = db.get(models.InventoryPlan, audit.plan_id)
+    own = db.get(models.InventoryPlanLine, audit.plan_line_id) if audit.plan_line_id else None
+    shift_plan_line(own, line, -1)
+    counted = "" if line.physical_qty is None else f" Se descartó el conteo de {line.physical_qty:g}."
+    db.add(models.AuditLog(audit_id=audit.id, actor=user.username, action="CAMBIAR_LINEA",
+                           details=f"{trace} Salió de la toma.{counted}"))
+    db.execute(update(models.AuditLog).where(models.AuditLog.audit_line_id == line.id).values(audit_line_id=None))
+    db.execute(update(models.AuditEvidence).where(models.AuditEvidence.audit_line_id == line.id).values(audit_line_id=None))
+    db.delete(line)
+    db.flush()
+    plans.log(db, plan, "SKU_RECLASIFICADO", f"{trace} Salió de la toma {audit.number}.", actor=user.username, line=own)
+    annulled = close_empty_line_audit(db, audit, own, plan, code, target_family, user)
+    db.commit()
+    return {"effect": effect, "line": None, "stock_rows": stock_rows, "audit_annulled": annulled,
+            "message": f"{code} pasó a la línea {target_family} y salió de esta toma." + (EMPTY_LINE_NOTE if annulled else "")}
+
+
+EMPTY_LINE_NOTE = " La línea quedó sin SKU: su toma se anuló y la línea quedó cerrada sin stock."
+
+
+def close_empty_line_audit(db, audit, own, plan, code, target_family, user) -> bool:
+    """Si la toma de la línea se quedó sin SKU, se anula y la línea queda cerrada sin stock (no hay nada que contar)."""
+    db.flush()
+    if db.scalar(select(func.count()).select_from(models.AuditLine).where(models.AuditLine.audit_id == audit.id)):
+        return False
+    plans.annul_audit(db, audit, f"La línea quedó sin SKU: su último SKU, {code}, pasó a la línea {target_family}.",
+                      actor=user.username)
+    if own:
+        own.status, own.closed_at, own.sku_count, own.values_json = "SIN_STOCK", models.utcnow(), 0, "{}"
+        plans.log(db, plan, "LINEA_SIN_STOCK", f"{own.family}: sin SKU tras pasar {code} a la línea {target_family}; "
+                  f"la toma {audit.number} se anuló.", actor=user.username, line=own)
+    plans.sync_plan(db, plan)
+    return True
 
 
 @app.post("/api/audits/{audit_id}/import-base")

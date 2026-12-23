@@ -7,13 +7,16 @@ import unicodedata
 from pathlib import Path
 
 from fastapi import HTTPException, Request
+import os
+
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from . import models
 from . import rq_models as m
 
-UPLOADS = Path(__file__).resolve().parent.parent / "rq_uploads"
+# Carpeta de archivos del módulo RQ. RQ_UPLOADS_DIR la cambia (las pruebas usan una carpeta temporal).
+UPLOADS = Path(os.environ.get("RQ_UPLOADS_DIR") or Path(__file__).resolve().parent.parent / "rq_uploads")
 EPS = 1e-6
 
 PRIORITIES = ("CRITICA", "ALTA", "NORMAL", "BAJA")

@@ -161,6 +161,15 @@ class AuditLabelItem(BaseModel):
     line_id: int
     copies: int = Field(ge=1, le=999)
     reason: Literal["SIN_ETIQUETA", "DETERIORADA", "DATOS_INCORRECTOS"] = "SIN_ETIQUETA"
+    # Ubicación impresa en la etiqueta, tomada del campo Ubicación del producto. Sin ella la etiqueta lleva
+    # el código del almacén y la línea conserva su ubicación.
+    location_code: Optional[str] = Field(default=None, max_length=80)
+
+
+class AuditLineFamilyChange(BaseModel):
+    """Cambio de línea (familia) de un SKU mal clasificado durante el conteo."""
+    family: str = Field(min_length=1, max_length=100)
+    reason: str = Field(min_length=1, max_length=300)
 
 
 class AuditLabelBatch(BaseModel):
