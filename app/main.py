@@ -10,8 +10,10 @@ from pathlib import Path, PureWindowsPath
 from datetime import date, datetime, time, timedelta, timezone
 import math
 import json
+import re
 import uuid
 import secrets
+import unicodedata
 from openpyxl import load_workbook
 from .config import settings
 from .database import Base, engine, get_db, SessionLocal
@@ -19,7 +21,7 @@ from .file_storage import product_photo_storage
 from .dashboard import ANNULLED, router as dashboard_router, record_initial_count
 from . import models, schemas, rq_models  # noqa: F401  (rq_models registra las tablas del módulo RQ)
 from .rq import router as rq_router
-from . import plans
+from . import evaluations, plans
 from .plans import router as plans_router
 from .plan_report import router as plan_report_router
 from .rq_dashboard import router as rq_dashboard_router
@@ -68,17 +70,64 @@ def ensure_audit_cancellation_columns():
 def ensure_inventory_plan_columns():
     # Tomas por línea de un plan de inventario parcial y la evaluación única del plan.
     ensure_compatibility_columns("audits", {"plan_id": "INTEGER", "plan_line_id": "INTEGER", "assigned_user_id": "INTEGER"})
-    ensure_compatibility_columns("warehouse_evaluations", {"plan_id": "INTEGER"})
+    ensure_compatibility_columns("warehouse_evaluations", {"plan_id": "INTEGER", "updated_at": "DATETIME",
+                                                           "completed_at": "DATETIME", "completed_by": "VARCHAR(120) DEFAULT ''"})
     ensure_compatibility_columns("inventory_plans", {"scope": "VARCHAR(10) NOT NULL DEFAULT 'TODAS'",
                                                      "max_parallel": "INTEGER NOT NULL DEFAULT 1"})
 
 
+LINE_CHANGE = re.compile(r"^(?P<code>.+?): línea .*? → (?P<family>.+?)(?: \(línea nueva\))?\. Motivo: ")
+
+
+def restore_family_overrides(db: Session) -> int:
+    """Reconoce los cambios de línea hechos antes de guardar `family_override`, desde la trazabilidad de las tomas.
+
+    Solo completa los productos que no lo tienen, así que puede ejecutarse en cada arranque.
+    """
+    latest = {}
+    for details in db.scalars(select(models.AuditLog.details).where(
+            models.AuditLog.action == "CAMBIAR_LINEA").order_by(models.AuditLog.id)):
+        match = LINE_CHANGE.match(details or "")
+        if match:
+            latest[match["code"]] = match["family"]
+    if not latest:
+        return 0
+    products = db.scalars(select(models.Product).where(models.Product.code.in_(list(latest)),
+                                                       models.Product.family_override.is_(None))).all()
+    restored = 0
+    for product in products:
+        family = latest.get(product.code)
+        if family:
+            product.family_override = family
+            restored += 1
+    db.commit()
+    return restored
+
+
+def retire_evaluation_stage(db: Session) -> int:
+    """La evaluación dejó de ser una etapa de la toma: las que esperaban en ella continúan en conciliación."""
+    waiting = db.scalars(select(models.Audit).where(models.Audit.status == "EVALUACION")).all()
+    for audit in waiting:
+        audit.status = "CONCILIACION"
+        db.add(models.AuditLog(audit_id=audit.id, actor="SISTEMA", action="ETAPA_ACTUALIZADA",
+            details="La evaluación de almacenes ahora se realiza con el inventario cerrado; la toma continúa en conciliación"))
+    db.commit()
+    return len(waiting)
+
+
 Base.metadata.create_all(bind=engine)
+ensure_compatibility_columns("products", {"family_override": "VARCHAR(100)"})
 ensure_inventory_plan_columns()
 ensure_user_deletion_column()
 ensure_account_activity_columns()
 ensure_audit_cancellation_columns()
 ensure_audit_label_columns()
+ensure_compatibility_columns("audits", {
+    "second_count_status": "VARCHAR(10) DEFAULT ''", "second_count_by": "VARCHAR(120) DEFAULT ''", "second_count_at": "DATETIME",
+})
+ensure_compatibility_columns("audit_lines", {
+    "first_count_qty": "FLOAT", "second_count_qty": "FLOAT", "second_count_notes": "TEXT",
+})
 ensure_compatibility_columns("stock_imports", {
     "is_current": "BOOLEAN", "deleted_at": "DATETIME", "deleted_by": "VARCHAR(40)",
 })
@@ -137,6 +186,10 @@ if engine.dialect.name == "sqlite":
                     conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
         conn.exec_driver_sql("UPDATE audits SET status = 'CERRADO' WHERE status = 'CERRADA'")
 
+with SessionLocal() as startup_db:
+    restore_family_overrides(startup_db)
+    retire_evaluation_stage(startup_db)
+
 app = FastAPI(
     title=settings.app_name,
     version="2.3.3.3",
@@ -149,6 +202,7 @@ app.include_router(rq_dashboard_router)
 app.include_router(rq_panel_router)
 app.include_router(rq_router)
 app.include_router(plans_router)
+app.include_router(evaluations.router)
 app.include_router(plan_report_router)
 
 SESSION_COOKIE = "isamisa_session"
@@ -671,7 +725,7 @@ def dashboard(db: Session = Depends(get_db)):
     products = db.scalar(select(func.count()).select_from(models.Product)) or 0
     audits = db.scalar(select(func.count()).select_from(models.Audit).where(models.Audit.status != ANNULLED)) or 0
     active = db.scalar(select(func.count()).select_from(models.Audit).where(
-        models.Audit.status.in_(("EN_PROCESO", "EVALUACION", "CONCILIACION", "CIERRE"))
+        models.Audit.status.in_(("EN_PROCESO", "CONCILIACION", "CIERRE"))
     )) or 0
     return {"warehouses": warehouses, "products": products, "audits": audits, "active_audits": active}
 
@@ -901,58 +955,6 @@ def toggle_product_status(product_id: int, active: int, db: Session = Depends(ge
     if not item: raise HTTPException(404,"Producto no encontrado.")
     item.active=1 if active else 0; db.commit(); db.refresh(item); return item
 
-@app.get("/api/warehouse-evaluations")
-def list_warehouse_evaluations(db: Session = Depends(get_db)):
-    rows=db.scalars(select(models.WarehouseEvaluation).order_by(models.WarehouseEvaluation.created_at.desc())).all()
-    return [{"id":x.id,"audit_id":x.audit_id,"warehouse_id":x.warehouse_id,"subwarehouse_id":x.subwarehouse_id,"period":x.period,"auditor":x.auditor,"scores":json.loads(x.scores_json or "[]"),"observations":x.observations,"score_percent":x.score_percent,"status":x.status,"created_at":x.created_at.isoformat()} for x in rows]
-
-@app.post("/api/warehouse-evaluations", status_code=201)
-def create_warehouse_evaluation(payload: dict, db: Session = Depends(get_db),
-                                user: models.User = Depends(require_current_user)):
-    try:
-        audit_id=int(payload["audit_id"]) if payload.get("audit_id") is not None else None
-        requested_warehouse_id=int(payload.get("warehouse_id",0))
-        requested_subwarehouse_id=int(payload["subwarehouse_id"]) if payload.get("subwarehouse_id") is not None else None
-    except (TypeError,ValueError):
-        raise HTTPException(400,"La ubicación o auditoría indicada no es válida")
-    audit=lock_audit(audit_id,db,("EVALUACION",),"La auditoría no está en la etapa de evaluación",user=user) if audit_id is not None else None
-    wh=db.get(models.Warehouse,audit.warehouse_id if audit else requested_warehouse_id)
-    if not wh: raise HTTPException(404,"Almacén no encontrado")
-    subid=audit.subwarehouse_id if audit else requested_subwarehouse_id
-    if audit and (requested_warehouse_id != audit.warehouse_id or
-                  requested_subwarehouse_id != audit.subwarehouse_id or
-                  str(payload.get("period", "")) != audit.period):
-        raise HTTPException(400,"La evaluación debe corresponder al almacén, subalmacén y periodo de la auditoría")
-    if subid:
-        sub=db.get(models.Subwarehouse,int(subid))
-        if not sub or sub.warehouse_id != wh.id: raise HTTPException(400,"Subalmacén no corresponde al almacén seleccionado")
-    scores=payload.get("scores",[])
-    if not isinstance(scores,list) or (audit and not scores):
-        raise HTTPException(400,"Registra los puntajes de la evaluación antes de continuar")
-    try:
-        score_values=[(float(row.get("score",0)),float(row.get("max",5))) for row in scores]
-        if any(not math.isfinite(score) or not math.isfinite(maximum) or maximum <= 0 or score < 1 or score > maximum for score,maximum in score_values):
-            raise ValueError
-    except (AttributeError,TypeError,ValueError):
-        raise HTTPException(400,"La evaluación contiene puntajes inválidos")
-    max_total=sum(maximum for _,maximum in score_values)
-    achieved=sum(score for score,_ in score_values)
-    percent=round(achieved/max_total*100,2) if max_total else 0
-    period=audit.period if audit else str(payload.get("period",""))
-    auditor=str(payload.get("auditor") or (audit.responsible if audit else ""))
-    item=db.scalar(select(models.WarehouseEvaluation).where(models.WarehouseEvaluation.audit_id==audit.id)) if audit else None
-    if item is None:
-        item=models.WarehouseEvaluation(audit_id=audit.id if audit else None,warehouse_id=wh.id,subwarehouse_id=subid,period=period,auditor=auditor)
-        db.add(item)
-    item.scores_json=json.dumps(scores,ensure_ascii=False)
-    item.observations=str(payload.get("observations",""))
-    item.score_percent=percent
-    item.auditor=auditor
-    if audit:
-        db.add(models.AuditLog(audit_id=audit.id,actor=user.username,action="EVALUACION_GUARDADA",details=f"Evaluación de almacén registrada: {percent:.2f}%"))
-    db.commit(); db.refresh(item)
-    return {"id":item.id,"audit_id":item.audit_id,"score_percent":percent,"status":item.status}
-
 @app.get("/api/audits", response_model=list[schemas.AuditOut])
 def list_audits(db: Session = Depends(get_db)):
     return db.scalars(select(models.Audit).order_by(models.Audit.created_at.desc())).all()
@@ -978,7 +980,7 @@ def create_audit(payload: schemas.AuditIn, db: Session = Depends(get_db),
     open_audit = db.scalar(select(models.Audit).where(
         models.Audit.warehouse_id == payload.warehouse_id,
         models.Audit.subwarehouse_id == payload.subwarehouse_id,
-        models.Audit.status.in_(("EN_PROCESO", "EVALUACION", "CONCILIACION", "CIERRE")),
+        models.Audit.status.in_(("EN_PROCESO", "CONCILIACION", "CIERRE")),
     ).limit(1))
     if open_audit:
         raise HTTPException(409, f"Ya existe una auditoría abierta para esta ubicación: {open_audit.number}.")
@@ -1046,9 +1048,9 @@ def create_audit(payload: schemas.AuditIn, db: Session = Depends(get_db),
         db.rollback()
         raise HTTPException(409, "El número de auditoría ya existe.")
 
-OPEN_AUDIT_STATUSES = ("EN_PROCESO", "EVALUACION", "CONCILIACION", "CIERRE")
+OPEN_AUDIT_STATUSES = ("EN_PROCESO", "CONCILIACION", "CIERRE")
 AUDIT_STATUS_LABELS = {
-    "EN_PROCESO": "conteo", "EVALUACION": "evaluación", "CONCILIACION": "conciliación",
+    "EN_PROCESO": "conteo", "CONCILIACION": "conciliación",
     "CIERRE": "pendiente de cierre", "CERRADO": "cerrada", "CERRADA": "cerrada",
 }
 
@@ -1201,6 +1203,11 @@ def add_audit_line(audit_id: int, payload: schemas.AuditLineIn, db: Session = De
 def register_audit_product(audit_id: int, payload: schemas.AuditProductIn, db: Session = Depends(get_db),
                            user: models.User = Depends(require_current_user)):
     audit = lock_counting_audit(audit_id, db, user=user)
+    own = db.get(models.InventoryPlanLine, audit.plan_line_id) if audit.plan_line_id else None
+    if own and not payload.family:
+        payload.family = own.family  # En el inventario por línea, el producto pertenece a la línea que se cuenta.
+    elif payload.family:
+        payload.family = database_families(db, audit).get(plans.family_key(payload.family), payload.family)
     plans.check_family_turn(db, audit, payload.family)
     duplicate_message = "El SKU ya está registrado en el maestro de productos."
     if db.scalar(select(models.Product.id).where(func.lower(models.Product.code) == payload.code.lower()).limit(1)):
@@ -1246,6 +1253,7 @@ def import_products(file: UploadFile = File(...), db: Session = Depends(get_db))
                 data['currency'] = data['currency'].strip().upper()
                 if data['currency'] not in ('PEN','USD','EUR'): raise ValueError("Moneda inválida")
                 if item: 
+                    if item.family_override: data['family']=item.family_override  # corregida en un inventario
                     for k,v in data.items(): setattr(item,k,v)
                     updated+=1
                 else: db.add(models.Product(code=code,**data)); added+=1
@@ -1321,6 +1329,16 @@ def database_families(db: Session, audit: models.Audit) -> dict[str, str]:
     return names
 
 
+@app.get("/api/audits/{audit_id}/families")
+def audit_families(audit_id: int, db: Session = Depends(get_db)):
+    """Líneas para registrar un producto: la de la toma, si es de una línea de plan, y todas las registradas."""
+    audit = db.get(models.Audit, audit_id)
+    if not audit:
+        raise HTTPException(404, "Auditoría no encontrada")
+    own = db.get(models.InventoryPlanLine, audit.plan_line_id) if audit.plan_line_id else None
+    return {"line": own.family if own else None, "families": sorted(database_families(db, audit).values(), key=str.casefold)}
+
+
 def family_options(db: Session, audit: models.Audit, current: str) -> list[dict]:
     """Líneas a las que puede pasar un SKU de la toma y qué le pasa al SKU en cada una.
 
@@ -1371,24 +1389,64 @@ def update_stock_family(db: Session, audit: models.Audit, code: str, family: str
         models.StockLine.deleted_at.is_(None)).values(family=family)).rowcount or 0
 
 
+def plain_family(value) -> str:
+    """Nombre de línea sin mayúsculas ni tildes, para no registrar dos veces la misma línea."""
+    text = unicodedata.normalize("NFD", plans.family_key(value))
+    return "".join(char for char in text if not unicodedata.combining(char))
+
+
+def new_family(db: Session, audit: models.Audit, requested: str) -> str:
+    """Valida el nombre de una línea nueva. Las líneas no tienen tabla propia: existen por los SKU que las llevan."""
+    name = " ".join(requested.split()).upper()  # Como las líneas que llegan del ERP.
+    if len(name) < 2 or not any(char.isalnum() for char in name) or plain_family(name) == plain_family(plans.NO_FAMILY):
+        raise HTTPException(422, "Escribe un nombre válido para la línea nueva (al menos 2 caracteres).")
+    existing = next((family for family in database_families(db, audit).values() if plain_family(family) == plain_family(name)), None)
+    if existing:
+        raise HTTPException(409, f"La línea {existing} ya está registrada. Elígela de la lista.")
+    return name
+
+
+def stock_rows_of(db: Session, base: models.StockImport | None, code: str) -> int:
+    if not base:
+        return 0
+    return db.scalar(select(func.count()).select_from(models.StockLine).where(
+        models.StockLine.stock_import_id == base.id, models.StockLine.code == code,
+        models.StockLine.deleted_at.is_(None))) or 0
+
+
+def register_stock_sku(db: Session, audit: models.Audit, line: models.AuditLine, family: str) -> bool:
+    """Agrega a la base de stock vigente un SKU que no figuraba, con el stock de sistema que tiene en la toma."""
+    base = current_stock_base(db, audit.warehouse_id, audit.subwarehouse_id, lock=True)
+    if not base:
+        return False
+    db.add(models.StockLine(
+        stock_import_id=base.id, code=line.snapshot_code, family=family, description=line.snapshot_description,
+        unit=line.snapshot_unit, quantity=line.system_qty or 0, currency=line.snapshot_currency or "PEN",
+        unit_cost=line.snapshot_unit_cost or 0, location_code=line.location_code or "", lot=line.lot or ""))
+    return True
+
+
 @app.get("/api/audit-lines/{line_id}/families")
 def audit_line_families(line_id: int, db: Session = Depends(get_db)):
     line = db.get(models.AuditLine, line_id)
     if not line:
         raise HTTPException(404, "Línea no encontrada")
     audit = db.get(models.Audit, line.audit_id)
+    base = current_stock_base(db, audit.warehouse_id, audit.subwarehouse_id)
     return {"plan": bool(audit.plan_id), "current": line.snapshot_family or "",
+            "has_base": base is not None, "stock_rows": stock_rows_of(db, base, line.snapshot_code),
             "options": family_options(db, audit, line.snapshot_family)}
 
 
 @app.post("/api/audit-lines/{line_id}/family")
 def change_audit_line_family(line_id: int, payload: schemas.AuditLineFamilyChange, db: Session = Depends(get_db),
                              user: models.User = Depends(require_current_user)):
-    """Pasa un SKU mal clasificado a otra línea registrada.
+    """Pasa un SKU mal clasificado a otra línea registrada o, con `new_line`, a una línea nueva.
 
     La línea se cambia solo en la base de stock vigente del almacén (en la misma base) y en el maestro de productos.
     En la toma de una línea de plan el SKU además sale de la toma y la línea que se cuenta descuenta su SKU y su
     valorizado; el plan no crea líneas ni toma el SKU en otra línea o toma.
+    Una línea nueva queda registrada al llevarla el SKU en la base vigente: los siguientes inventarios la toman de ahí.
     """
     audit, line = lock_audit_line(line_id, db, ("EN_PROCESO",), "El SKU solo cambia de línea durante el conteo.", user=user)
     reason = " ".join(payload.reason.split())
@@ -1398,19 +1456,32 @@ def change_audit_line_family(line_id: int, payload: schemas.AuditLineFamilyChang
     current = line.snapshot_family or ""
     if requested == plans.family_key(current):
         raise HTTPException(400, f"El SKU ya pertenece a la línea {plans.family_name(current)}.")
-    option = next((item for item in family_options(db, audit, current) if plans.family_key(item["family"]) == requested), None)
+    if payload.new_line:
+        option = {"family": new_family(db, audit, payload.family), "effect": "SALIR" if audit.plan_id else "RECLASIFICAR"}
+    else:
+        option = next((item for item in family_options(db, audit, current) if plans.family_key(item["family"]) == requested), None)
     if not option:
         raise HTTPException(404, "Elige una de las líneas registradas en la base de datos.")
     effect, target_family, code = option["effect"], option["family"], line.snapshot_code
 
     # La línea se corrige en la misma base de stock del almacén y en el maestro de productos.
     stock_rows = update_stock_family(db, audit, code, target_family)
+    # Si el SKU no estaba en la base, la línea nueva se registra allí con él.
+    registered = payload.new_line and not stock_rows and register_stock_sku(db, audit, line, target_family)
     product = db.get(models.Product, line.product_id)
     if product:
-        product.family = target_family
-    trace = (f"{code}: línea {plans.family_name(current)} → {target_family}. Motivo: {reason}. "
+        product.family = product.family_override = target_family
+    trace = (f"{code}: línea {plans.family_name(current)} → {target_family}{' (línea nueva)' if payload.new_line else ''}. Motivo: {reason}. "
              + (f"Base de stock vigente actualizada ({stock_rows} {'registro' if stock_rows == 1 else 'registros'})."
-                if stock_rows else "El SKU no figura en la base de stock vigente."))
+                if stock_rows else "SKU registrado en la base de stock vigente." if registered
+                else "El SKU no figura en la base de stock vigente."))
+    moved = f"{code} pasó a la línea {'nueva ' if payload.new_line else ''}{target_family}"
+    if payload.new_line and not stock_rows:
+        warning = (" Quedó en la base del almacén sin stock: el inventario lo tomará cuando tenga stock."
+                   if registered and not has_stock(line.system_qty) else "" if registered
+                   else " Esta ubicación no tiene base de stock vigente: la línea solo quedó en el maestro de productos.")
+    else:
+        warning = ""
 
     if effect == "RECLASIFICAR":
         line.snapshot_family = target_family
@@ -1419,7 +1490,7 @@ def change_audit_line_family(line_id: int, payload: schemas.AuditLineFamilyChang
         db.commit()
         db.refresh(line)
         return {"effect": effect, "line": line_out(line), "stock_rows": stock_rows,
-                "message": f"{code} pasó a la línea {target_family}."}
+                "registered": registered, "message": f"{moved}.{warning}"}
 
     # Inventario por línea: el SKU deja la toma y la línea que se cuenta descuenta su SKU y su valorizado.
     plan = db.get(models.InventoryPlan, audit.plan_id)
@@ -1436,7 +1507,7 @@ def change_audit_line_family(line_id: int, payload: schemas.AuditLineFamilyChang
     annulled = close_empty_line_audit(db, audit, own, plan, code, target_family, user)
     db.commit()
     return {"effect": effect, "line": None, "stock_rows": stock_rows, "audit_annulled": annulled,
-            "message": f"{code} pasó a la línea {target_family} y salió de esta toma." + (EMPTY_LINE_NOTE if annulled else "")}
+            "registered": registered, "message": f"{moved} y salió de esta toma.{warning}" + (EMPTY_LINE_NOTE if annulled else "")}
 
 
 EMPTY_LINE_NOTE = " La línea quedó sin SKU: su toma se anuló y la línea quedó cerrada sin stock."
@@ -1466,9 +1537,9 @@ def import_audit_base(audit_id: int, file: UploadFile = File(...), db: Session =
     lock_audit(audit_id,db,("EN_PROCESO",),'La auditoría no está abierta',user=user)
     try:
         headers=[str(c.value or '').strip().lower() for c in ws[1]]
-        aliases={'code':['code','codigo','código'],'description':['description','descripcion','descripción'],'family':['family','familia'],'unit':['unit','unidad'],'qty':['system_qty','cantidad sistema','cantidad','stock'],'cost':['unit_cost','costo','cost','costo unitario']}
+        aliases={'code':['code','codigo','código'],'description':['description','descripcion','descripción'],'family':['family','familia','linea','línea'],'unit':['unit','unidad'],'qty':['system_qty','cantidad sistema','cantidad','stock'],'cost':['unit_cost','costo','cost','costo unitario']}
         idx={k:next((headers.index(a) for a in v if a in headers),None) for k,v in aliases.items()}
-        if idx['code'] is None or idx['qty'] is None: raise ValueError('La base debe incluir Código y Cantidad sistema; Descripción, Unidad y Familia son recomendadas.')
+        if idx['code'] is None or idx['qty'] is None: raise ValueError('La base debe incluir Código y Cantidad sistema; Descripción, Unidad y Línea son recomendadas.')
         added=skipped=errors=0; new_codes=set()
         for rownum,row in enumerate(ws.iter_rows(min_row=2,values_only=True),2):
             code=str(row[idx['code']] or '').strip(); qty=row[idx['qty']]
@@ -1482,6 +1553,7 @@ def import_audit_base(audit_id: int, file: UploadFile = File(...), db: Session =
                 if not product and not desc: skipped+=1; continue
                 if code in new_codes: skipped+=1; continue
                 family=str(row[idx['family']] or (product.family if product else '') if idx['family'] is not None else (product.family if product else '')).strip()
+                if product and product.family_override: family=product.family_override  # corregida en un inventario
                 unit=str(row[idx['unit']] or (product.unit if product else 'UND') if idx['unit'] is not None else (product.unit if product else 'UND')).strip()
                 cost=None
                 if idx['cost'] is not None and row[idx['cost']] not in (None,''):
@@ -1569,6 +1641,7 @@ def update_audit_line_reconciliation(line_id: int, payload: schemas.AuditLineRec
                                      user: models.User = Depends(require_current_user)):
     audit, line = lock_audit_line(line_id, db, ("CONCILIACION",),
                                   "La decisión solo se puede editar durante la conciliación", user=user)
+    ensure_second_count_done(audit)
     if line.physical_qty is None:
         raise HTTPException(409, "No se puede conciliar un producto sin conteo físico")
 
@@ -1662,33 +1735,155 @@ def complete_audit_count(audit_id: int, payload: schemas.AuditCountBatch, db: Se
         db.commit()
         return {"status": audit.status, "complete": False, "lines": len(lines), "counted": counted, "pending": pending}
 
-    audit.status = "CONCILIACION" if audit.plan_id else "EVALUACION"
+    audit.status = "CONCILIACION"
     db.add(models.AuditLog(audit_id=audit.id, actor=user.username, action="CONTEO_COMPLETADO",
-        details=count_done_detail(audit, len(lines))))
+        details=count_done_detail(len(lines))))
     db.commit()
-    return {"status": audit.status, "complete": True, "lines": len(lines), "counted": counted, "pending": 0}
+    return {"status": audit.status, "complete": True, "lines": len(lines), "counted": counted, "pending": 0,
+            "differences": sum(line.physical_qty != line.system_qty for line in lines)}
 
-@app.post("/api/audits/{audit_id}/evaluation")
-def start_audit_evaluation(audit_id: int, db: Session = Depends(get_db),
-                           user: models.User = Depends(require_current_user)):
-    audit = lock_audit(audit_id, db, ("EN_PROCESO",), "La auditoría debe estar en conteo para iniciar la evaluación", user=user)
+def count_done_detail(lines: int) -> str:
+    return f"Conteo completo; {lines} productos pasan a conciliación"
+
+
+# ---------- Segundo conteo: verificación cruzada de las diferencias antes de conciliar ----------
+#
+# Al completar el primer conteo se puede volver a contar solo lo que no cuadró. Mientras está abierto, `physical_qty`
+# conserva el primer conteo; al guardarlo, la segunda cantidad pasa a ser la física y la primera queda en
+# `first_count_qty` para contrastarlas. Es opcional y se hace una sola vez por toma.
+
+
+def ensure_second_count_done(audit: models.Audit):
+    if audit.second_count_status == "ABIERTO":
+        raise HTTPException(409, "Hay un segundo conteo en curso. Guárdalo o cancélalo antes de continuar.")
+
+
+def second_count_summary(db: Session, audit: models.Audit, lines) -> dict:
+    """Estado del segundo conteo: DISPONIBLE, ABIERTO, CERRADO o vacío si no corresponde."""
+    status = audit.second_count_status or ""
+    differences = sum(line.physical_qty is not None and line.physical_qty != line.system_qty for line in lines)
+    if not status and differences and audit.status == "CONCILIACION" and not reconciliation_started(db, audit.id):
+        status = "DISPONIBLE"
+    verified = [line for line in lines if line.first_count_qty is not None]
+    first = db.execute(select(models.AuditLog.actor, models.AuditLog.created_at).where(
+        models.AuditLog.audit_id == audit.id, models.AuditLog.action == "CONTEO_COMPLETADO")
+        .order_by(models.AuditLog.id.desc()).limit(1)).first() if status else None
+    return {
+        "status": status, "differences": differences, "lines": len(verified),
+        "counted": sum(line.second_count_qty is not None for line in verified),
+        "by": audit.second_count_by or "", "at": as_utc(audit.second_count_at).isoformat() if audit.second_count_at else None,
+        "first_by": first.actor if first else "", "first_at": as_utc(first.created_at).isoformat() if first else None,
+    }
+
+
+def reconciliation_started(db: Session, audit_id: int) -> bool:
+    return db.scalar(select(models.AuditLog.id).where(
+        models.AuditLog.audit_id == audit_id, models.AuditLog.action == "CONCILIAR_LINEA").limit(1)) is not None
+
+
+def lock_second_count(audit_id: int, db: Session, *, user: models.User):
+    audit = lock_audit(audit_id, db, ("CONCILIACION",),
+                       "El segundo conteo se realiza después del primer conteo y antes de conciliar.", user=user)
+    if audit.second_count_status != "ABIERTO":
+        raise HTTPException(409, "No hay un segundo conteo en curso en esta toma.")
+    lines = db.scalars(select(models.AuditLine).where(models.AuditLine.audit_id == audit_id,
+                                                      models.AuditLine.first_count_qty.is_not(None))).all()
+    return audit, lines
+
+
+def store_second_count(lines, payload: schemas.SecondCountBatch):
+    by_id = {line.id: line for line in lines}
+    ids = [item.line_id for item in payload.lines]
+    if len(ids) != len(set(ids)):
+        raise HTTPException(400, "El segundo conteo contiene productos repetidos.")
+    if any(line_id not in by_id for line_id in ids):
+        raise HTTPException(400, "Algún producto no forma parte del segundo conteo.")
+    for item in payload.lines:
+        by_id[item.line_id].second_count_qty = item.quantity
+        by_id[item.line_id].second_count_notes = item.notes.strip()
+
+
+@app.post("/api/audits/{audit_id}/second-count")
+def start_second_count(audit_id: int, db: Session = Depends(get_db),
+                       user: models.User = Depends(require_current_user)):
+    audit = lock_audit(audit_id, db, ("CONCILIACION",),
+                       "El segundo conteo se realiza después del primer conteo y antes de conciliar.", user=user)
+    if audit.second_count_status:
+        raise HTTPException(409, "El segundo conteo ya está en curso." if audit.second_count_status == "ABIERTO"
+                            else "Esta toma ya tiene su segundo conteo.")
+    if reconciliation_started(db, audit.id):
+        raise HTTPException(409, "La conciliación ya tiene decisiones registradas: el segundo conteo se realiza antes de conciliar.")
     lines = db.scalars(select(models.AuditLine).where(models.AuditLine.audit_id == audit_id)).all()
-    if not lines:
-        raise HTTPException(400, "La auditoría no contiene productos")
-    pending = sum(line.physical_qty is None for line in lines)
-    if pending:
-        raise HTTPException(400, f"Faltan {pending} productos por contar")
-    audit.status = "CONCILIACION" if audit.plan_id else "EVALUACION"
-    db.add(models.AuditLog(audit_id=audit.id, actor=user.username, action="CONTEO_COMPLETADO",
-        details=count_done_detail(audit, len(lines))))
+    differences = [line for line in lines if line.physical_qty is not None and line.physical_qty != line.system_qty]
+    if not differences:
+        raise HTTPException(409, "No hay productos con diferencia para un segundo conteo.")
+    for line in differences:
+        line.first_count_qty, line.second_count_qty, line.second_count_notes = line.physical_qty, None, ""
+    audit.second_count_status = "ABIERTO"
+    audit.second_count_by, audit.second_count_at = user.display_name or user.username, models.utcnow()
+    db.add(models.AuditLog(audit_id=audit.id, actor=user.username, action="SEGUNDO_CONTEO_INICIADO",
+                           details=f"Segundo conteo de {len(differences)} productos con diferencia"))
     db.commit()
-    return {"status": audit.status, "lines": len(lines)}
+    return {"status": "ABIERTO", "lines": len(differences)}
 
 
-def count_done_detail(audit, lines: int) -> str:
-    if audit.plan_id:
-        return f"Conteo completo; {lines} productos pasan a conciliación (la evaluación del almacén se registra al cierre del plan)"
-    return f"Conteo completo; {lines} productos pasan a evaluación de almacenes"
+@app.put("/api/audits/{audit_id}/second-count")
+def save_second_count(audit_id: int, payload: schemas.SecondCountBatch, db: Session = Depends(get_db),
+                      user: models.User = Depends(require_current_user)):
+    """Guarda el avance sin tocar todavía las cantidades físicas de la toma."""
+    _, lines = lock_second_count(audit_id, db, user=user)
+    store_second_count(lines, payload)
+    db.commit()
+    return {"lines": len(lines), "counted": sum(line.second_count_qty is not None for line in lines)}
+
+
+@app.post("/api/audits/{audit_id}/second-count/complete")
+def complete_second_count(audit_id: int, payload: schemas.SecondCountBatch, db: Session = Depends(get_db),
+                          user: models.User = Depends(require_current_user)):
+    """Cierra el segundo conteo: su cantidad pasa a ser la física de cada producto verificado."""
+    audit, lines = lock_second_count(audit_id, db, user=user)
+    store_second_count(lines, payload)
+    pending = sum(line.second_count_qty is None for line in lines)
+    if pending:
+        raise HTTPException(400, f"Faltan {pending} productos por contar en el segundo conteo.")
+    result = {"lines": len(lines), "matched": 0, "confirmed": 0, "changed": 0}
+    for line in lines:
+        first, second = line.first_count_qty, line.second_count_qty
+        result["matched" if second == line.system_qty else "confirmed" if second == first else "changed"] += 1
+        # El motivo elegido en el primer conteo se conserva solo si la diferencia sigue siendo del mismo tipo.
+        reason = automatic_reason(second, line.system_qty)
+        if not (reason and reason == automatic_reason(first, line.system_qty) and (line.reason or "").strip()):
+            line.reason = reason
+        line.physical_qty = second
+        note = (line.second_count_notes or "").strip()
+        if note:
+            line.notes = "\n".join(filter(None, [(line.notes or "").strip(), f"2.º conteo: {note}"]))
+        db.add(models.AuditLog(audit_id=audit.id, audit_line_id=line.id, actor=user.username, action="SEGUNDO_CONTEO",
+                               details=f"{line.snapshot_code}: primer conteo {first:g} → segundo conteo {second:g}; "
+                                       f"sistema {line.system_qty:g}{f'; {note}' if note else ''}"))
+    audit.second_count_status = "CERRADO"
+    audit.second_count_by, audit.second_count_at = user.display_name or user.username, models.utcnow()
+    db.add(models.AuditLog(audit_id=audit.id, actor=user.username, action="SEGUNDO_CONTEO_COMPLETADO",
+                           details=f"{len(lines)} productos verificados: {result['matched']} cuadran con el sistema, "
+                                   f"{result['confirmed']} confirman la diferencia y {result['changed']} cambian de cantidad"))
+    db.commit()
+    return {"status": "CERRADO", **result}
+
+
+@app.post("/api/audits/{audit_id}/second-count/cancel")
+def cancel_second_count(audit_id: int, db: Session = Depends(get_db),
+                        user: models.User = Depends(require_current_user)):
+    """Descarta el segundo conteo en curso; la toma sigue con las cantidades del primero."""
+    audit, lines = lock_second_count(audit_id, db, user=user)
+    counted = sum(line.second_count_qty is not None for line in lines)
+    for line in lines:
+        line.first_count_qty = line.second_count_qty = None
+        line.second_count_notes = ""
+    audit.second_count_status, audit.second_count_by, audit.second_count_at = "", "", None
+    db.add(models.AuditLog(audit_id=audit.id, actor=user.username, action="SEGUNDO_CONTEO_CANCELADO",
+                           details=f"Se descartó con {counted} de {len(lines)} productos contados; se mantiene el primer conteo"))
+    db.commit()
+    return {"status": ""}
 
 
 def build_audit_valuation(lines):
@@ -1732,30 +1927,11 @@ def build_audit_valuation(lines):
     }
 
 
-@app.post("/api/audits/{audit_id}/reconcile")
-def move_audit_to_reconciliation(audit_id: int, db: Session = Depends(get_db),
-                                 user: models.User = Depends(require_current_user)):
-    audit = lock_audit(audit_id, db, ("EVALUACION",), "La auditoría debe completar la evaluación antes de conciliar", user=user)
-    evaluation = db.scalar(select(models.WarehouseEvaluation).where(models.WarehouseEvaluation.audit_id == audit_id))
-    if not evaluation:
-        raise HTTPException(400, "Guarda la evaluación de almacenes antes de continuar")
-    lines = db.scalars(select(models.AuditLine).where(models.AuditLine.audit_id == audit_id)).all()
-    if not lines:
-        raise HTTPException(400, "La auditoría no contiene productos")
-    pending = sum(line.physical_qty is None for line in lines)
-    if pending:
-        raise HTTPException(400, f"Faltan {pending} productos por contar")
-    audit.status = "CONCILIACION"
-    db.add(models.AuditLog(audit_id=audit.id, actor=user.username, action="EVALUACION_COMPLETADA",
-        details=f"Evaluación de almacenes {evaluation.score_percent:.2f}%; {len(lines)} productos pasan a conciliación"))
-    db.commit()
-    return {"status": audit.status, "lines": len(lines), "evaluation_percent": evaluation.score_percent}
-
-
 @app.post("/api/audits/{audit_id}/prepare-close")
 def prepare_audit_close(audit_id: int, db: Session = Depends(get_db),
                         user: models.User = Depends(require_current_user)):
     audit = lock_audit(audit_id, db, ("CONCILIACION",), "La auditoría debe estar en conciliación para preparar el cierre", user=user)
+    ensure_second_count_done(audit)
     lines = db.scalars(select(models.AuditLine).where(models.AuditLine.audit_id == audit_id)).all()
     if not lines:
         raise HTTPException(400, "La auditoría no contiene productos")
@@ -1806,9 +1982,9 @@ def audit_summary(audit_id:int,db:Session=Depends(get_db)):
     surplus_lines=[x for x in counted if x.physical_qty > x.system_qty]
     factory_lines=[x for x in counted if x.condition == "FALLADO" or (x.reason or '').strip().upper() in ('FALLA DE FABRICA','FALLA DE FÁBRICA')]
     valuation=json.loads(audit.closed_valuation_json) if audit.closed_valuation_json else build_audit_valuation(lines)
-    evaluation=db.scalar(select(models.WarehouseEvaluation).where(models.WarehouseEvaluation.audit_id==audit_id))
+    evaluation=evaluations.finished_evaluation(db, audit_id=audit_id)
     evaluation_summary={"id":evaluation.id,"score_percent":evaluation.score_percent,"observations":evaluation.observations} if evaluation else None
-    return {'lines':len(lines),'counted':len(counted),'perfect_lines':perfect,'eri':(perfect/len(counted)*100 if counted else 0),'surplus':sum(max(0,x.physical_qty-x.system_qty) for x in counted),'shortage':sum(max(0,x.system_qty-x.physical_qty) for x in counted),'pending':len(lines)-len(counted),'valuation':valuation,'evaluation':evaluation_summary,'closed_at':audit.closed_at.isoformat() if audit.closed_at else None,'shortage_pct':(len(shortage_lines)/len(counted)*100 if counted else 0),'surplus_pct':(len(surplus_lines)/len(counted)*100 if counted else 0),'factory_failure_pct':(len(factory_lines)/len(counted)*100 if counted else 0),'factory_failure_lines':len(factory_lines),'shortage_lines':len(shortage_lines),'surplus_lines':len(surplus_lines)}
+    return {'second_count':second_count_summary(db,audit,lines),'lines':len(lines),'counted':len(counted),'perfect_lines':perfect,'eri':(perfect/len(counted)*100 if counted else 0),'surplus':sum(max(0,x.physical_qty-x.system_qty) for x in counted),'shortage':sum(max(0,x.system_qty-x.physical_qty) for x in counted),'pending':len(lines)-len(counted),'valuation':valuation,'evaluation':evaluation_summary,'closed_at':audit.closed_at.isoformat() if audit.closed_at else None,'shortage_pct':(len(shortage_lines)/len(counted)*100 if counted else 0),'surplus_pct':(len(surplus_lines)/len(counted)*100 if counted else 0),'factory_failure_pct':(len(factory_lines)/len(counted)*100 if counted else 0),'factory_failure_lines':len(factory_lines),'shortage_lines':len(shortage_lines),'surplus_lines':len(surplus_lines)}
 
 @app.get("/api/audits/summaries")
 def audit_summaries(db: Session = Depends(get_db)):
@@ -1868,7 +2044,7 @@ def audits_dashboard(warehouse_id: int | None = None, subwarehouse_id: int | Non
         models.AuditLine.audit_id.in_(audit_by_id)
     )).all() if audit_by_id else []
 
-    states = {"EN_PROCESO": 0, "EVALUACION": 0, "CONCILIACION": 0, "CIERRE": 0, "CERRADO": 0}
+    states = {"EN_PROCESO": 0, "CONCILIACION": 0, "CIERRE": 0, "CERRADO": 0}
     for audit in audits:
         state = "CERRADO" if audit.status in ("CERRADO", "CERRADA") else audit.status
         states[state] = states.get(state, 0) + 1
@@ -1880,7 +2056,7 @@ def audits_dashboard(warehouse_id: int | None = None, subwarehouse_id: int | Non
     failed = [line for line in counted if line.condition == "FALLADO"]
     values_by_currency = defaultdict(float)
     reasons = defaultdict(int)
-    families = defaultdict(lambda: {"family": "Sin familia", "counted": 0, "exact": 0, "shortages": 0, "surpluses": 0, "failed": 0})
+    families = defaultdict(lambda: {"family": "Sin línea", "counted": 0, "exact": 0, "shortages": 0, "surpluses": 0, "failed": 0})
     products_with_differences = defaultdict(lambda: {"code": "", "description": "", "audits": set(), "units": 0.0})
     warehouse_metrics = defaultdict(lambda: {"warehouse_id": 0, "audits": 0, "counted": 0, "exact": 0, "shortages": 0, "surpluses": 0})
     auditor_metrics = defaultdict(lambda: {"auditor": "", "counted": 0, "exact": 0})
@@ -1900,7 +2076,7 @@ def audits_dashboard(warehouse_id: int | None = None, subwarehouse_id: int | Non
         if line.physical_qty is None:
             continue
         diff = line.physical_qty - line.system_qty
-        family = line.snapshot_family or "Sin familia"
+        family = line.snapshot_family or "Sin línea"
         family_metric = families[family]
         family_metric["family"] = family
         family_metric["counted"] += 1
@@ -2039,7 +2215,7 @@ def dashboard_analysis(warehouse_id: int | None = None, period: str | None = Non
                 row["exact"] += 1
         code = line.snapshot_code or (product.code if product else str(line.product_id))
         desc = line.snapshot_description or (product.description if product else "Producto")
-        family = line.snapshot_family or (product.family if product else "Sin familia") or "Sin familia"
+        family = line.snapshot_family or (product.family if product else "Sin línea") or "Sin línea"
         if diff < 0:
             valuation["shortage_value"] += -diff * cost
             key = (currency, code)

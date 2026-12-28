@@ -1,4 +1,4 @@
-"""Planes de inventario parcial: conteo por líneas (familias) en orden, plazos, evaluación al final y ciclos."""
+"""Planes de inventario parcial: conteo por líneas (familias) en orden, plazos, cierre y ciclos."""
 import os
 import tempfile
 from datetime import timedelta
@@ -15,7 +15,6 @@ from app import models, plans  # noqa: E402
 from app.security import hash_password  # noqa: E402
 
 PASSWORD = "PlanPrueba-2026"
-SCORES = [{"key": str(index), "score": 4, "max": 5} for index in range(5)]
 STOCK = [
     # código, familia, cantidad, costo, moneda
     ("A-1", "Aceros", 10, 50, "PEN"),
@@ -117,7 +116,7 @@ def statuses(plan):
     return [(line["family"], line["status"]) for line in plan["lines"]]
 
 
-def test_plan_counts_lines_in_order_and_closes_after_the_warehouse_evaluation():
+def test_plan_counts_lines_in_order_and_closes_without_a_warehouse_evaluation():
     client = login()
     warehouse_id = load_stock()
     preview = client.get("/api/inventory-plans/families", params={"warehouse_id": warehouse_id}).json()
@@ -185,9 +184,6 @@ def test_plan_counts_lines_in_order_and_closes_after_the_warehouse_evaluation():
     assert plan["progress"]["lines_pct"] == 100
     assert plan["progress"]["counted"] == 6 and plan["progress"]["exact"] == 4
     close_url = f"/api/inventory-plans/{plan['id']}/close"
-    assert client.post(close_url, json={"reason": ""}).status_code == 400
-    evaluation = client.post(f"/api/inventory-plans/{plan['id']}/evaluation", json={"scores": SCORES})
-    assert evaluation.status_code == 200 and evaluation.json()["evaluation"]["score_percent"] == 80
     closed = client.post(close_url, json={"reason": ""})
     assert closed.status_code == 200, closed.text
     assert closed.json()["status"] == "CERRADO" and closed.json()["next_plan"] is None
@@ -221,7 +217,6 @@ def test_expired_plan_gives_grace_to_a_counted_line_and_closes_partially():
 
     plan = get_plan(client, plan)
     assert plan["status"] == "EVALUACION"
-    assert client.post(f"/api/inventory-plans/{plan['id']}/evaluation", json={"scores": SCORES}).status_code == 200
     close_url = f"/api/inventory-plans/{plan['id']}/close"
     assert client.post(close_url, json={"reason": ""}).status_code == 422
     closed = client.post(close_url, json={"reason": "Inventario anual priorizado por auditoría externa"})
@@ -258,7 +253,6 @@ def test_cyclic_plan_renews_with_carried_lines_first_and_appends_new_families():
 
     set_today(today + timedelta(days=7))
     assert get_plan(client, plan)["status"] == "EVALUACION"
-    assert client.post(f"/api/inventory-plans/{plan['id']}/evaluation", json={"scores": SCORES}).status_code == 200
     closed = client.post(f"/api/inventory-plans/{plan['id']}/close",
                          json={"reason": "Ciclo corto por cierre contable"}).json()
     assert closed["status"] == "CERRADO_PARCIAL"
@@ -402,7 +396,7 @@ def test_parallel_lines_each_with_its_own_gestor_and_no_crossings():
     reassigned = admin.post(assign_url, json={"assignee_id": user_id("PLANUSER")})
     assert reassigned.status_code == 200, reassigned.text
     assert reassigned.json()["active_lines"][0]["assignee_name"] == "Planuser"
-    assert second.post(f"/api/audits/{second_audit['id']}/evaluation").status_code == 403
+    assert second.post(f"/api/audits/{second_audit['id']}/complete-count", json={"lines": []}).status_code == 403
     close_tramo(first, second_audit["id"])
     parallel_url = f"/api/inventory-plans/{plan['id']}/parallel"
     assert first.post(parallel_url, json={"max_parallel": 3}).status_code == 403
@@ -637,7 +631,7 @@ def test_supervisor_adds_a_base_line_to_a_running_plan_at_the_end_or_as_the_next
     assert len(events) == 2 and "Motivo: Prioridad por auditoría externa" in events[0]["details"]
 
 
-def test_adding_a_line_reopens_a_plan_waiting_for_its_evaluation():
+def test_adding_a_line_reopens_a_plan_waiting_to_be_closed():
     admin = login()
     warehouse_id = load_stock()
     plan = create_plan(admin, warehouse_id, scope="SELECCION", families=["Bombas"])
@@ -725,3 +719,35 @@ def test_differences_are_listed_per_currency_without_mixing_amounts():
     # Aunque USD tenga más valor en diferencias, el orden lo da el plan; sin orden, alfabético.
     assert [group["currency"] for group in differences_by_currency([item("U", "USD", 1, 9999.0), item("P", "PEN", 1, 1.0)], ["PEN", "USD"])] == ["PEN", "USD"]
     assert [group["currency"] for group in differences_by_currency([item("U", "USD", 1, 9999.0), item("P", "PEN", 1, 1.0)])] == ["PEN", "USD"]
+
+
+def test_new_line_from_a_plan_toma_is_counted_by_the_next_plan():
+    admin = login()
+    warehouse_id = load_stock()
+    plan = create_plan(admin, warehouse_id)
+    steel = start(admin, plan)["audit"]
+    lines = {line["snapshot_code"]: line for line in admin.get(f"/api/audits/{steel['id']}/lines").json()}
+    moved = admin.post(f"/api/audit-lines/{lines['A-2']['id']}/family",
+                       json={"family": "Perfiles", "reason": "Merece su propia línea", "new_line": True})
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["effect"] == "SALIR" and base_families()[1]["A-2"] == "PERFILES"
+    assert "PERFILES" not in line_totals(admin, plan)  # el plan en curso no cambia solo
+    assert admin.post(f"/api/inventory-plans/{plan['id']}/cancel", json={"reason": "Se reemplaza por otro plan"}).status_code == 200
+    renewed = create_plan(admin, warehouse_id)
+    assert line_totals(admin, renewed)["PERFILES"] == ("PENDIENTE", 1, {"PEN": 320.0})
+
+
+def test_registered_product_takes_the_line_of_the_toma():
+    admin = login()
+    warehouse_id = load_stock()
+    steel = start(admin, create_plan(admin, warehouse_id))["audit"]
+    info = admin.get(f"/api/audits/{steel['id']}/families").json()
+    assert info == {"line": "Aceros", "families": ["Aceros", "Bombas", "Cables"]}
+    url = f"/api/audits/{steel['id']}/products"
+    for code, family in (("N-1", ""), ("N-2", " aceros ")):
+        created = admin.post(url, json={"code": code, "description": "Hallado", "family": family})
+        assert created.status_code == 201, created.text
+        assert created.json()["snapshot_family"] == "Aceros"
+    with SessionLocal() as db:
+        assert {db.query(models.Product).filter_by(code=code).one().family for code in ("N-1", "N-2")} == {"Aceros"}
+    assert admin.get("/api/audits/9999/families").status_code == 404

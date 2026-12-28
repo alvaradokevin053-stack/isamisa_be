@@ -36,7 +36,7 @@ def audit_rows(db, audit_ids):
                     func.coalesce(func.nullif(models.AuditLine.snapshot_description, ""),
                                   models.Product.description).label("description"),
                     func.coalesce(func.nullif(models.AuditLine.snapshot_family, ""), models.Product.family,
-                                  "Sin familia").label("family"),
+                                  "Sin línea").label("family"),
                     models.AuditLine.location_code, models.AuditLine.reason, models.AuditLine.condition,
                     func.upper(func.trim(models.AuditLine.snapshot_currency)).label("currency"), unit_col.label("unit"))
              .join(models.Product, models.Product.id == models.AuditLine.product_id)

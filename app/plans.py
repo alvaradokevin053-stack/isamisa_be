@@ -5,8 +5,8 @@ Una ubicación se cuenta línea por línea (familia de producto) siguiendo un or
 (o un administrador) modifica su toma, y cada gestor tiene una sola línea abierta. Un gestor continúa el plan
 abriendo la siguiente línea cuando no queda ninguna en conteo; abrir otra línea en paralelo, delegar o reasignar
 líneas y cambiar el límite es solo de administradores y supervisores. Cada línea se cuenta con una
-toma propia (tipo PARCIAL) que sigue el flujo conteo → conciliación → cierre; la evaluación del almacén se
-registra una sola vez, al final del plan.
+toma propia (tipo PARCIAL) que sigue el flujo conteo → conciliación → cierre; el almacén se evalúa
+una sola vez, con el plan ya cerrado (ver evaluations.py).
 
 Para evitar cruces, mientras haya líneas en conteo no se cambia la base de stock de la ubicación (ver
 stock.py), un SKU de otra línea en conteo se rechaza indicando su gestor y no se inicia una línea que comparte
@@ -41,17 +41,17 @@ from .stock import available_stock_lines, current_stock_base
 
 router = APIRouter(prefix="/api/inventory-plans")
 LIMA = timezone(timedelta(hours=-5))
-OPEN_AUDIT = ("EN_PROCESO", "EVALUACION", "CONCILIACION", "CIERRE")
+OPEN_AUDIT = ("EN_PROCESO", "CONCILIACION", "CIERRE")
 COUNTED_AUDIT = ("CONCILIACION", "CIERRE")  # conteo completo: solo falta conciliar o cerrar
 ANNULLED = "ANULADO"
-OPEN_PLAN = ("ABIERTO", "EVALUACION")
+OPEN_PLAN = ("ABIERTO", "EVALUACION")  # EVALUACION: ya no quedan líneas por contar; el plan está por cerrar
 DONE_LINE = ("CERRADA", "SIN_STOCK")
 GRACE_DAYS = 2          # días tras el vencimiento para conciliar y cerrar una línea ya contada
 STALE_LINE_DAYS = 2     # una línea abierta más tiempo acumula movimientos de stock
 STALE_BASE_HOURS = 24   # antigüedad máxima recomendada de la base de stock al iniciar una línea
 MAX_SPAN_DAYS = 366
 MAX_PARALLEL = 5        # líneas en conteo a la vez como máximo en un plan
-NO_FAMILY = "Sin familia"
+NO_FAMILY = "Sin línea"
 SYSTEM = "SISTEMA"
 MODALITY_LABELS = {"MES": "Mes calendario", "DIAS": "Plazo en días", "RANGO": "Rango de fechas", "CICLICO": "Cíclico continuo"}
 
@@ -94,7 +94,9 @@ def begin_write(db: Session):
 
 
 def family_name(value) -> str:
-    return " ".join(str(value or "").split()) or NO_FAMILY
+    name = " ".join(str(value or "").split())
+    # "Sin familia" es el nombre anterior de NO_FAMILY: vale por la misma línea.
+    return NO_FAMILY if name.casefold() in ("", "sin familia") else name
 
 
 def family_key(value) -> str:
@@ -315,7 +317,7 @@ def annul_audit(db, audit, reason, actor=SYSTEM):
 # ---------- Ciclo de vida ----------
 
 def sync_plan(db, plan, today=None) -> bool:
-    """Aplica el vencimiento y el paso a evaluación. Devuelve True si cambió algo."""
+    """Aplica el vencimiento y el paso a «por cerrar». Devuelve True si cambió algo."""
     if plan.status != "ABIERTO":
         return False
     today = today or lima_today()
@@ -348,13 +350,13 @@ def sync_plan(db, plan, today=None) -> bool:
         return True
     if lines and all(line.status in DONE_LINE for line in lines):
         plan.status = "EVALUACION"
-        log(db, plan, "LINEAS_COMPLETAS", f"{len(lines)} líneas cerradas; pasa a la evaluación del almacén.")
+        log(db, plan, "LINEAS_COMPLETAS", f"{len(lines)} líneas cerradas; el plan queda por cerrar.")
         return True
     return changed
 
 
 def on_tramo_closed(db, audit, actor):
-    """La toma de una línea se cerró: la línea queda cerrada y, si era la última, el plan pasa a evaluación."""
+    """La toma de una línea se cerró: la línea queda cerrada y, si era la última, el plan queda por cerrar."""
     if not audit.plan_line_id:
         return
     line = db.get(models.InventoryPlanLine, audit.plan_line_id)
@@ -372,7 +374,7 @@ def on_tramo_closed(db, audit, actor):
         lines = plan_lines(db, plan.id)
         if all(item.status in DONE_LINE for item in lines):
             plan.status = "EVALUACION"
-            log(db, plan, "LINEAS_COMPLETAS", f"{len(lines)} líneas cerradas; pasa a la evaluación del almacén.")
+            log(db, plan, "LINEAS_COMPLETAS", f"{len(lines)} líneas cerradas; el plan queda por cerrar.")
 
 
 def on_tramo_annulled(db, audit, actor):
@@ -468,7 +470,7 @@ def plan_alerts(db, plan, lines, today):
                 stale.append(line.family)
         if stale:
             names = ", ".join(stale[:3]) + (f" y {len(stale) - 3} más" if len(stale) > 3 else "")
-            alerts.append(dict(tone="serious", text=f"{len(stale)} familias superan {plan.max_idle_days} días sin contarse: {names}."))
+            alerts.append(dict(tone="serious", text=f"{len(stale)} líneas superan {plan.max_idle_days} días sin contarse: {names}."))
     return alerts
 
 
@@ -507,7 +509,9 @@ def serialize(db, plan, today=None, *, detail=True):
                     assignee_name=audit.responsible if audit else "", started_at=iso(line.started_at),
                     skus_counted=done, skus_total=total)
 
-    evaluation = db.scalar(select(models.WarehouseEvaluation).where(models.WarehouseEvaluation.plan_id == plan.id))
+    evaluation = db.scalar(select(models.WarehouseEvaluation).where(
+        models.WarehouseEvaluation.plan_id == plan.id, models.WarehouseEvaluation.status != "EN_PROCESO")
+        .order_by(models.WarehouseEvaluation.id.desc()).limit(1))
     result = dict(
         id=plan.id, number=plan.number, warehouse_id=plan.warehouse_id, subwarehouse_id=plan.subwarehouse_id,
         modality=plan.modality, modality_label=MODALITY_LABELS.get(plan.modality, plan.modality), scope=plan.scope,
@@ -646,12 +650,6 @@ class AddLineIn(BaseModel):
 
 class ReasonIn(BaseModel):
     reason: str = Field(default="", max_length=500)
-
-
-class EvaluationIn(BaseModel):
-    scores: list[dict] = Field(min_length=1, max_length=200)
-    observations: str = Field(default="", max_length=4000)
-    auditor: str = Field(default="", max_length=120)
 
 
 # ---------- Endpoints ----------
@@ -809,7 +807,7 @@ def start_next_line(plan_id: int, request: Request, payload: Optional[StartIn] =
     sync_plan(db, plan, today)
     if plan.status != "ABIERTO":
         db.commit()
-        raise HTTPException(409, "El plan ya no admite conteos: está en evaluación o cerrado.")
+        raise HTTPException(409, "El plan ya no admite conteos: está por cerrar o cerrado.")
     if today < plan.start_date:
         raise HTTPException(409, f"El plan inicia el {plan.start_date.strftime('%d/%m/%Y')}.")
     if today > plan.end_date:
@@ -861,7 +859,7 @@ def start_next_line(plan_id: int, request: Request, payload: Optional[StartIn] =
             db.add(line)
             db.flush()
             lines.append(line)
-            log(db, plan, "LINEA_AGREGADA", f"{entry['family']}: familia nueva en la base de stock; se agrega al final.",
+            log(db, plan, "LINEA_AGREGADA", f"{entry['family']}: línea nueva en la base de stock; se agrega al final.",
                 actor=actor, line=line)
 
     def without_stock(line):
@@ -1020,7 +1018,7 @@ def set_parallel(plan_id: int, payload: ParallelIn, request: Request, db: Sessio
 @router.post("/{plan_id}/lines")
 def add_line(plan_id: int, payload: AddLineIn, request: Request, db: Session = Depends(get_db)):
     """Agrega a un plan en curso una línea de la base de stock vigente que no estaba en el plan (administrador o
-    supervisor), al final del orden o como la siguiente, con motivo. Un plan en evaluación vuelve a estar en curso."""
+    supervisor), al final del orden o como la siguiente, con motivo. Un plan por cerrar vuelve a estar en curso."""
     user = current_user(request)
     if not supervises(user):
         raise HTTPException(403, "Solo un administrador o supervisor puede agregar líneas a un plan en curso.")
@@ -1121,43 +1119,6 @@ def recount_line(plan_id: int, line_id: int, payload: ReasonIn, request: Request
     return serialize(db, plan, today)
 
 
-def validated_scores(scores):
-    try:
-        values = [(float(row.get("score", 0)), float(row.get("max", 5))) for row in scores]
-    except (AttributeError, TypeError, ValueError):
-        raise HTTPException(400, "La evaluación contiene puntajes inválidos.")
-    if any(not math.isfinite(score) or not math.isfinite(maximum) or maximum <= 0 or score < 1 or score > maximum
-           for score, maximum in values):
-        raise HTTPException(400, "La evaluación contiene puntajes inválidos.")
-    total = sum(maximum for _, maximum in values)
-    return round(sum(score for score, _ in values) / total * 100, 2) if total else 0
-
-
-@router.post("/{plan_id}/evaluation")
-def save_plan_evaluation(plan_id: int, payload: EvaluationIn, request: Request, db: Session = Depends(get_db)):
-    """Evaluación del almacén: una sola por plan, cuando ya no quedan líneas por contar."""
-    user = current_user(request)
-    plan = locked_plan(db, plan_id)
-    if sync_plan(db, plan):
-        db.commit()
-        plan = locked_plan(db, plan_id)
-    if plan.status != "EVALUACION":
-        raise HTTPException(409, "La evaluación del almacén se registra al final del plan, cuando no quedan líneas en conteo.")
-    percent = validated_scores(payload.scores)
-    item = db.scalar(select(models.WarehouseEvaluation).where(models.WarehouseEvaluation.plan_id == plan.id))
-    if item is None:
-        item = models.WarehouseEvaluation(plan_id=plan.id, audit_id=None, warehouse_id=plan.warehouse_id,
-                                          subwarehouse_id=plan.subwarehouse_id, period=lima_today().strftime("%Y-%m"))
-        db.add(item)
-    item.scores_json = json.dumps(payload.scores, ensure_ascii=False)
-    item.observations = payload.observations
-    item.auditor = " ".join((payload.auditor or plan.responsible).split())
-    item.score_percent = percent
-    log(db, plan, "EVALUACION_GUARDADA", f"Evaluación del almacén {percent:.2f} %.", actor=actor_name(user))
-    db.commit()
-    return serialize(db, plan)
-
-
 def next_cycle(db, plan, today, actor):
     """Crea el siguiente ciclo de un plan cíclico: primero lo que quedó sin contar, luego lo más antiguo."""
     base, families = stock_universe(db, plan.warehouse_id, plan.subwarehouse_id)
@@ -1200,7 +1161,7 @@ def next_cycle(db, plan, today, actor):
 
 @router.post("/{plan_id}/close")
 def close_plan(plan_id: int, payload: ReasonIn, request: Request, db: Session = Depends(get_db)):
-    """Cierra el plan tras la evaluación. Con líneas sin contar queda como cierre parcial y exige un motivo."""
+    """Cierra el plan cuando no quedan líneas por contar. Con líneas sin contar queda como cierre parcial y exige un motivo."""
     user = current_user(request)
     plan = locked_plan(db, plan_id)
     today = lima_today()
@@ -1209,8 +1170,6 @@ def close_plan(plan_id: int, payload: ReasonIn, request: Request, db: Session = 
         plan = locked_plan(db, plan_id)
     if plan.status != "EVALUACION":
         raise HTTPException(409, "El plan se cierra cuando no quedan líneas por contar o vence su plazo.")
-    if not db.scalar(select(models.WarehouseEvaluation.id).where(models.WarehouseEvaluation.plan_id == plan.id)):
-        raise HTTPException(400, "Guarda la evaluación del almacén antes de cerrar el plan.")
     lines = plan_lines(db, plan.id)
     missing = [line for line in lines if line.status not in DONE_LINE]
     reason = clean_reason(payload.reason, what="el motivo del cierre parcial") if missing else " ".join(payload.reason.split())

@@ -18,7 +18,7 @@ os.environ["DATABASE_URL"] = f"sqlite:///{_db_temp.name}/test.db"
 from app.main import app, initialize_admin  # noqa: E402
 from app import main as api_module  # noqa: E402
 from app.database import Base, engine, SessionLocal  # noqa: E402
-from app import models  # noqa: E402
+from app import models, plans  # noqa: E402
 from app.security import MODULES, hash_password, verify_password  # noqa: E402
 
 
@@ -718,18 +718,6 @@ def test_initial_admin_is_created_with_a_hashed_temporary_password(client):
         assert set(json.loads(user.permissions_json)) == set(MODULES)
 
 
-def complete_warehouse_evaluation(client, audit):
-    response = client.post('/api/warehouse-evaluations', json={
-        'audit_id': audit['id'],
-        'warehouse_id': audit['warehouse_id'],
-        'subwarehouse_id': audit['subwarehouse_id'],
-        'period': audit['period'],
-        'auditor': audit['responsible'],
-        'scores': [{'key': str(index), 'score': 4, 'max': 5} for index in range(20)]
-    })
-    assert response.status_code == 201, response.text
-
-
 def test_audit_summaries_aggregate_all_audit_lines_in_one_response(client):
     warehouse = client.post('/api/warehouses', json={'name': 'Central', 'code': ''}).json()
     headers = ['Codigo', 'Familia', 'Descripcion', 'Unidad', 'Cantidad', 'Moneda', 'Costo']
@@ -795,13 +783,8 @@ def test_audit_links_latest_warehouse_stock_and_closes_once(client):
     assert automatic_count.json()['reason'] == 'FALTANTE'
     assert client.put(f"/api/audit-lines/{line['id']}", json={
         'physical_qty': 9, 'reason': 'FALTANTE'}).status_code == 200
-    assert client.post(f"/api/audits/{audit['id']}/reconcile").status_code == 409
-    transition = client.post(f"/api/audits/{audit['id']}/evaluation")
-    assert transition.status_code == 200
-    assert transition.json()['status'] == 'EVALUACION'
-    assert client.post(f"/api/audits/{audit['id']}/reconcile").status_code == 400
-    complete_warehouse_evaluation(client, audit)
-    transition = client.post(f"/api/audits/{audit['id']}/reconcile")
+    assert client.post(f"/api/audits/{audit['id']}/prepare-close").status_code == 409
+    transition = client.post(f"/api/audits/{audit['id']}/complete-count", json={'lines': []})
     assert transition.status_code == 200
     assert transition.json()['status'] == 'CONCILIACION'
     assert client.post(f"/api/audits/{audit['id']}/close").status_code == 409
@@ -817,7 +800,7 @@ def test_audit_links_latest_warehouse_stock_and_closes_once(client):
     history = client.get(f"/api/audits/{audit['id']}/history").json()
     assert {entry['action'] for entry in history} >= {
         'CREAR_AUDITORIA', 'ACTUALIZAR_CONTEO', 'CONTEO_COMPLETADO',
-        'EVALUACION_GUARDADA', 'EVALUACION_COMPLETADA', 'CONCILIACION_COMPLETADA', 'CIERRE'
+        'CONCILIACION_COMPLETADA', 'CIERRE'
     }
 
 
@@ -936,7 +919,7 @@ def test_complete_count_saves_drafts_and_auto_classifies_differences(client):
     }]})
     assert completed.status_code == 200, completed.text
     assert completed.json()['complete'] is True
-    assert completed.json()['status'] == 'EVALUACION'
+    assert completed.json()['status'] == 'CONCILIACION'
     saved = {line['snapshot_code']: line for line in client.get(f"/api/audits/{audit['id']}/lines").json()}
     assert saved['SHORT-1']['reason'] == 'FALTANTE'
     assert saved['OVER-1']['reason'] == 'SOBRANTE'
@@ -1053,9 +1036,7 @@ def test_reconciliation_edits_line_decision_without_changing_physical_count(clie
     assert client.put(f"/api/audit-lines/{line['id']}", json={
         'physical_qty': 4, 'reason': 'FALTANTE'
     }).status_code == 200
-    assert client.post(f"/api/audits/{audit['id']}/evaluation").status_code == 200
-    complete_warehouse_evaluation(client, audit)
-    assert client.post(f"/api/audits/{audit['id']}/reconcile").status_code == 200
+    assert client.post(f"/api/audits/{audit['id']}/complete-count", json={'lines': []}).json()['status'] == 'CONCILIACION'
 
     crossed = client.put(f"/api/audit-lines/{line['id']}/reconciliation", json={
         'reason': 'CRUCE DE STOCK', 'notes': 'Verificar movimiento entre ubicaciones',
@@ -1131,9 +1112,7 @@ def test_audit_close_requires_complete_valuation_and_saves_it(client):
     line = client.get(f"/api/audits/{audit['id']}/lines").json()[0]
     assert line['snapshot_unit_cost'] is None
     assert client.put(f"/api/audit-lines/{line['id']}", json={'physical_qty': 2}).status_code == 200
-    assert client.post(f"/api/audits/{audit['id']}/evaluation").status_code == 200
-    complete_warehouse_evaluation(client, audit)
-    assert client.post(f"/api/audits/{audit['id']}/reconcile").status_code == 200
+    assert client.post(f"/api/audits/{audit['id']}/complete-count", json={'lines': []}).json()['status'] == 'CONCILIACION'
     prepared = client.post(f"/api/audits/{audit['id']}/prepare-close")
     assert prepared.status_code == 200
     assert prepared.json()['valuation']['complete'] is False
@@ -1490,9 +1469,7 @@ def test_stock_import_preserves_negative_unit_cost_and_signed_valuation(client):
     assert client.put(f"/api/audit-lines/{line['id']}", json={
         'physical_qty': 2, 'reason': 'FALTANTE'
     }).status_code == 200
-    assert client.post(f"/api/audits/{audit['id']}/evaluation").status_code == 200
-    complete_warehouse_evaluation(client, audit)
-    assert client.post(f"/api/audits/{audit['id']}/reconcile").status_code == 200
+    assert client.post(f"/api/audits/{audit['id']}/complete-count", json={'lines': []}).json()['status'] == 'CONCILIACION'
     prepared = client.post(f"/api/audits/{audit['id']}/prepare-close")
     assert prepared.status_code == 200, prepared.text
     valuation = prepared.json()['valuation']['by_currency'][0]
@@ -1581,8 +1558,6 @@ def test_audit_history_records_the_signed_in_user_at_every_stage(client):
     assert client.put(f"/api/audit-lines/{lines['A-1']['id']}", json={'physical_qty': 4}).status_code == 200
     assert client.post(f"/api/audits/{audit['id']}/complete-count", json={
         'lines': [{'line_id': lines['B-1']['id'], 'physical_qty': 2}]}).json()['complete'] is True
-    complete_warehouse_evaluation(client, audit)
-    assert client.post(f"/api/audits/{audit['id']}/reconcile").status_code == 200
     assert client.put(f"/api/audit-lines/{lines['A-1']['id']}/reconciliation", json={
         'reason': 'ERROR DE REGISTRO'}).status_code == 200
     assert client.post(f"/api/audits/{audit['id']}/prepare-close").status_code == 200
@@ -1591,7 +1566,7 @@ def test_audit_history_records_the_signed_in_user_at_every_stage(client):
     history = client.get(f"/api/audits/{audit['id']}/history").json()
     assert {entry['action'] for entry in history} == {
         'CREAR_AUDITORIA', 'ACTUALIZAR_CONTEO', 'REGISTRAR_CONTEO_INICIAL', 'GUARDAR_CONTEO',
-        'CONTEO_COMPLETADO', 'EVALUACION_GUARDADA', 'EVALUACION_COMPLETADA', 'CONCILIAR_LINEA',
+        'CONTEO_COMPLETADO', 'CONCILIAR_LINEA',
         'CONCILIACION_COMPLETADA', 'CIERRE',
     }
     assert {entry['actor'] for entry in history} == {'TESTADMIN'}
@@ -1612,8 +1587,6 @@ def _close_audit(client, audit):
     line = client.get(f"/api/audits/{audit['id']}/lines").json()[0]
     assert client.post(f"/api/audits/{audit['id']}/complete-count", json={
         'lines': [{'line_id': line['id'], 'physical_qty': line['system_qty']}]}).json()['complete'] is True
-    complete_warehouse_evaluation(client, audit)
-    assert client.post(f"/api/audits/{audit['id']}/reconcile").status_code == 200
     assert client.post(f"/api/audits/{audit['id']}/prepare-close").status_code == 200
     assert client.post(f"/api/audits/{audit['id']}/close").status_code == 200
 
@@ -1639,7 +1612,6 @@ def test_audit_created_by_mistake_is_annulled_and_frees_its_location(client):
     # Queda en solo lectura.
     assert client.put(f"/api/audit-lines/{line['id']}", json={'physical_qty': 5}).status_code == 409
     assert client.post(f"/api/audits/{audit['id']}/complete-count", json={'lines': []}).status_code == 409
-    assert client.post(f"/api/audits/{audit['id']}/evaluation").status_code == 409
     assert client.post('/api/audit-findings', json={
         'warehouse_id': warehouse['id'], 'audit_id': audit['id'], 'period': '2026-12', 'title': 'Hallazgo',
     }).status_code == 409
@@ -1710,9 +1682,7 @@ def test_concurrent_requests_open_and_close_an_audit_only_once(client):
     product = client.post('/api/products', json={'code': 'C-1', 'description': 'Producto C', 'unit_cost': 4}).json()
     assert client.post(f"/api/audits/{audit['id']}/lines", json={
         'product_id': product['id'], 'system_qty': 2, 'physical_qty': 2}).status_code == 201
-    assert client.post(f"/api/audits/{audit['id']}/evaluation").status_code == 200
-    complete_warehouse_evaluation(client, audit)
-    assert client.post(f"/api/audits/{audit['id']}/reconcile").status_code == 200
+    assert client.post(f"/api/audits/{audit['id']}/complete-count", json={'lines': []}).json()['status'] == 'CONCILIACION'
     assert client.post(f"/api/audits/{audit['id']}/prepare-close").status_code == 200
     with ThreadPoolExecutor(max_workers=2) as pool:
         closed = list(pool.map(lambda _: client.post(f"/api/audits/{audit['id']}/close"), range(2)))
@@ -1918,3 +1888,303 @@ def test_sku_changes_line_in_the_same_stock_base_and_lists_every_line_of_the_dat
     history = client.get(f"/api/audits/{audit['id']}/history").json()
     assert any(event['action'] == 'CAMBIAR_LINEA' and 'SKU-1: línea Abarrotes → Bebidas. Motivo: Gaseosa clasificada' in event['details']
                and 'Base de stock vigente actualizada (2 registros)' in event['details'] for event in history)
+
+
+def test_new_line_is_registered_with_the_sku_in_the_warehouse_stock_base(client):
+    warehouse = client.post('/api/warehouses', json={'name': 'Central'}).json()
+    headers = ['Código', 'Línea', 'Descripción', 'U.M.', 'Cantidad', 'Moneda', 'Costo', 'Ubicación']
+    imported = client.post('/api/stock-imports', params={'warehouse_id': warehouse['id']}, files={'file': excel(headers, [
+        ['SKU-1', 'Abarrotes', 'Impulsor', 'UND', 5, 'PEN', 2, 'R-01'], ['SKU-2', 'Abarrotes', 'Azúcar', 'KG', 3, 'PEN', 3, 'R-02'],
+        ['SKU-3', 'Fajas', 'Faja', 'UND', 3, 'PEN', 3, 'R-02']])})
+    base_id = imported.json()['import_id']
+    assert client.post('/api/products', json={'code': 'EXTRA', 'description': 'Hallado', 'family': 'Fajas'}).status_code == 201
+    audit = client.post('/api/audits', json={'warehouse_id': warehouse['id'], 'period': '2026-12', 'responsible': 'Kevin'}).json()
+    lines = {line['snapshot_code']: line for line in client.get(f"/api/audits/{audit['id']}/lines").json()}
+    url = f"/api/audit-lines/{lines['SKU-1']['id']}/family"
+    reason = 'No existía su línea'
+
+    info = client.get(f"/api/audit-lines/{lines['SKU-1']['id']}/families").json()
+    assert info['has_base'] is True and info['stock_rows'] == 1
+    assert client.post(url, json={'family': 'Bombas', 'reason': reason}).status_code == 404  # sin pedir línea nueva
+    for repeated in ('fajas', ' FÁJAS ', 'abarrotes'):
+        assert client.post(url, json={'family': repeated, 'reason': reason, 'new_line': True}).status_code in (400, 409)
+    for invalid in (' x ', '--', 'sin linea', 'sin familia'):
+        assert client.post(url, json={'family': invalid, 'reason': reason, 'new_line': True}).status_code == 422
+    created = client.post(url, json={'family': ' Repuestos  de bomba ', 'reason': reason, 'new_line': True})
+    assert created.status_code == 200, created.text
+    assert created.json()['line']['snapshot_family'] == 'REPUESTOS DE BOMBA' and created.json()['stock_rows'] == 1
+
+    # Ya registrada, otro SKU la elige de la lista.
+    options = client.get(f"/api/audit-lines/{lines['SKU-2']['id']}/families").json()['options']
+    assert 'REPUESTOS DE BOMBA' in [item['family'] for item in options]
+
+    # Un SKU hallado que no estaba en la base se agrega a ella; con stock 0 se avisa que aún no se cuenta.
+    product = next(item for item in client.get('/api/products').json() if item['code'] == 'EXTRA')
+    extra = client.post(f"/api/audits/{audit['id']}/lines", json={'product_id': product['id'], 'system_qty': 0}).json()
+    found = client.post(f"/api/audit-lines/{extra['id']}/family", json={'family': 'Hallazgos', 'reason': reason, 'new_line': True})
+    assert found.status_code == 200, found.text
+    assert found.json()['registered'] is True and 'sin stock' in found.json()['message']
+    stock = client.get(f'/api/stock-imports/{base_id}/lines').json()
+    stock = stock['lines'] if isinstance(stock, dict) else stock
+    assert {(line['code'], line['family'], line['quantity']) for line in stock} >= {
+        ('SKU-1', 'REPUESTOS DE BOMBA', 5), ('EXTRA', 'HALLAZGOS', 0)}
+    assert len(client.get('/api/stock-imports').json()) == 1
+
+    # El inventario por líneas ofrece la línea nueva y trae su SKU desde la base.
+    assert client.post(f"/api/audits/{audit['id']}/cancel", json={'reason': 'Fin de la prueba de línea'}).status_code == 200
+    families = client.get('/api/inventory-plans/families', params={'warehouse_id': warehouse['id']}).json()['families']
+    assert {item['family']: item['sku_count'] for item in families} == {'REPUESTOS DE BOMBA': 1, 'Abarrotes': 1, 'Fajas': 1}
+
+
+def test_line_corrected_in_an_inventory_wins_over_later_stock_files(client):
+    warehouse = client.post('/api/warehouses', json={'name': 'Central'}).json()
+    where = {'warehouse_id': warehouse['id']}
+    headers = ['Código', 'Línea', 'Descripción', 'U.M.', 'Cantidad', 'Moneda', 'Costo']
+    rows = [['SKU-1', 'ACEROS', 'Impulsor', 'UND', 5, 'PEN', 2], ['SKU-2', 'ACEROS', 'Platina', 'UND', 3, 'PEN', 3]]
+    load = lambda data, path='': client.post(f'/api/stock-imports{path}', params=where, files={'file': excel(headers, data)})
+
+    def families(base_id):
+        return {line['code']: (line['family'], line['quantity']) for line in client.get(f'/api/stock-imports/{base_id}/lines').json()}
+
+    old = load(rows).json()['import_id']
+    first = load(rows).json()['import_id']
+    audit = client.post('/api/audits', json={**where, 'period': '2026-12', 'responsible': 'Kevin'}).json()
+    line = next(item for item in client.get(f"/api/audits/{audit['id']}/lines").json() if item['snapshot_code'] == 'SKU-1')
+    assert client.post(f"/api/audit-lines/{line['id']}/family", json={
+        'family': 'Bombas', 'reason': 'Es una bomba', 'new_line': True}).status_code == 200
+    assert client.post(f"/api/audits/{audit['id']}/cancel", json={'reason': 'Fin de la prueba de línea'}).status_code == 200
+
+    # El archivo nuevo trae la línea antigua: la vista previa lo avisa y la carga conserva la corregida.
+    newer = [['sku-1', 'ACEROS', 'Impulsor', 'UND', 9, 'PEN', 4], ['SKU-2', 'PERFILES', 'Platina', 'UND', 1, 'PEN', 3]]
+    preview = load(newer, '/preview').json()
+    assert preview['kept_count'] == 1
+    assert preview['kept_families'] == [{'code': 'sku-1', 'file_family': 'ACEROS', 'family': 'BOMBAS'}]
+    newer[0][0] = 'SKU-1'
+    second = load(newer).json()
+    assert second['kept_count'] == 1
+    # Solo se conserva la línea; el stock y las líneas sin corrección salen del archivo.
+    assert families(second['import_id']) == {'SKU-1': ('BOMBAS', 9), 'SKU-2': ('PERFILES', 1)}
+    assert families(old)['SKU-1'] == ('ACEROS', 5)
+    assert client.post(f'/api/stock-imports/{old}/activate').status_code == 200
+    assert families(old)['SKU-1'] == ('BOMBAS', 5)
+
+    master = client.post('/api/products/import', files={'file': excel(['Código', 'Descripción', 'Línea'], [
+        ['SKU-1', 'Impulsor', 'ACEROS'], ['SKU-2', 'Platina', 'ACEROS']])})
+    assert master.status_code == 200, master.text
+    products = {item['code']: item['family'] for item in client.get('/api/products').json()}
+    assert products == {'SKU-1': 'BOMBAS', 'SKU-2': 'ACEROS'}
+    # Si el archivo ya coincide, no hay nada que avisar.
+    assert load([['SKU-1', 'Bombas', 'Impulsor', 'UND', 9, 'PEN', 4]], '/preview').json()['kept_count'] == 0
+    assert first != old
+
+
+def test_line_changes_made_before_the_override_are_recovered_from_the_history(client):
+    with SessionLocal() as db:
+        warehouse = models.Warehouse(code='H', name='Historial')
+        db.add_all([warehouse, models.Product(code='10', description='A', family='ABARROTES'),
+                    models.Product(code='11', description='B', family='X', family_override='FIJA')])
+        db.flush()
+        audit = models.Audit(number='H-1', warehouse_id=warehouse.id, period='2026-12', status='CERRADO')
+        db.add(audit)
+        db.flush()
+        for code, before, after in (('10', 'LIMPIEZA', 'ABARROTES'), ('10', 'ABARROTES', 'ACC. INCUBADORA'), ('11', 'X', 'Y')):
+            db.add(models.AuditLog(audit_id=audit.id, action='CAMBIAR_LINEA',
+                                   details=f'{code}: línea {before} → {after}. Motivo: Error en el ERP. Base de stock vigente actualizada (1 registro).'))
+        db.commit()
+        assert api_module.restore_family_overrides(db) == 1
+        assert api_module.restore_family_overrides(db) == 0
+        values = {product.code: product.family_override for product in db.scalars(select(models.Product))}
+        assert values == {'10': 'ACC. INCUBADORA', '11': 'FIJA'}
+
+
+def test_general_audit_lists_every_line_to_register_a_product(client):
+    warehouse = client.post('/api/warehouses', json={'name': 'Central'}).json()
+    for code, family in (('P-1', 'FAJAS'), ('P-2', 'ACEROS'), ('P-3', '')):
+        assert client.post('/api/products', json={'code': code, 'description': code, 'family': family}).status_code == 201
+    assert client.post('/api/stock-imports', params={'warehouse_id': warehouse['id']}, files={'file': excel(
+        ['Código', 'Línea', 'Descripción', 'U.M.', 'Cantidad', 'Moneda', 'Costo'],
+        [['P-1', 'FAJAS', 'Faja', 'UND', 5, 'PEN', 2]])}).status_code == 200
+    audit = client.post('/api/audits', json={'warehouse_id': warehouse['id'], 'period': '2026-12', 'responsible': 'Kevin'}).json()
+    assert client.get(f"/api/audits/{audit['id']}/families").json() == {'line': None, 'families': ['ACEROS', 'FAJAS']}
+    line = client.post(f"/api/audits/{audit['id']}/products", json={'code': 'P-4', 'description': 'Hallado', 'family': 'fajas'})
+    assert line.status_code == 201, line.text
+    assert line.json()['snapshot_family'] == 'FAJAS'
+
+
+def test_unnamed_line_reads_sin_linea_and_audit_base_accepts_linea(client):
+    warehouse = client.post('/api/warehouses', json={'code': 'SL', 'name': 'Sin línea'}).json()
+    headers = ['Código', 'Línea', 'Descripción', 'U.M.', 'Cantidad', 'Moneda', 'Costo']
+    client.post('/api/stock-imports', params={'warehouse_id': warehouse['id']}, files={'file': excel(headers, [
+        ['SL-1', '', 'Sin clasificar', 'UND', 5, 'PEN', 2], ['SL-2', 'Fajas', 'Faja', 'UND', 3, 'PEN', 3]])})
+    audit = client.post('/api/audits', json={'warehouse_id': warehouse['id'], 'period': '2026-12', 'responsible': 'Kevin'}).json()
+
+    # El nombre que devuelve el tablero es el mismo valor con el que se filtra.
+    board = client.get('/api/dashboard/management').json()
+    assert 'Sin línea' in board['options']['families'] and 'Sin familia' not in str(board)
+    assert client.get('/api/dashboard/management', params={'family': 'Sin línea'}).json()['current']['planned'] == 1
+
+    # La base de la toma acepta la columna con el nombre nuevo.
+    added = client.post(f"/api/audits/{audit['id']}/import-base", files={
+        'file': excel(['Código', 'Descripción', 'Línea', 'Unidad', 'Cantidad'], [['SL-3', 'Nuevo', 'Bombas', 'UND', 4]])})
+    assert added.status_code == 200, added.text
+    lines = {line['snapshot_code']: line for line in client.get(f"/api/audits/{audit['id']}/lines").json()}
+    assert lines['SL-3']['snapshot_family'] == 'Bombas'
+    assert plans.family_key('Sin familia') == plans.family_key('') == plans.family_key('Sin línea')
+
+
+def test_second_count_verifies_only_differences_before_reconciling(client):
+    warehouse = client.post('/api/warehouses', json={'code': 'SC', 'name': 'Segundo conteo'}).json()
+    headers = ['Código', 'Línea', 'Descripción', 'U.M.', 'Cantidad', 'Moneda', 'Costo']
+    client.post('/api/stock-imports', params={'warehouse_id': warehouse['id']}, files={'file': excel(headers, [
+        [f'SC-{n}', 'Fajas', f'Faja {n}', 'UND', 10, 'PEN', 2] for n in range(1, 6)])})
+    audit = client.post('/api/audits', json={'warehouse_id': warehouse['id'], 'period': '2026-12', 'responsible': 'Kevin'}).json()
+    url = f"/api/audits/{audit['id']}"
+
+    def lines():
+        return {line['snapshot_code']: line for line in client.get(f'{url}/lines').json()}
+
+    def state():
+        return client.get(f'{url}/summary').json()['second_count']
+
+    ids = {code: line['id'] for code, line in lines().items()}
+    assert client.post(f'{url}/second-count').status_code == 409  # el primer conteo sigue abierto
+    first = {'SC-1': 10, 'SC-2': 8, 'SC-3': 7, 'SC-4': 12, 'SC-5': 9}
+    done = client.post(f'{url}/complete-count', json={'lines': [
+        {'line_id': ids[code], 'physical_qty': qty, 'reason': 'ERROR DE DESPACHO' if code == 'SC-3' else '', 'notes': 'Rack alto' if code == 'SC-3' else ''}
+        for code, qty in first.items()]})
+    assert done.json()['status'] == 'CONCILIACION'
+    assert state()['status'] == 'DISPONIBLE' and state()['differences'] == 4
+
+    # Cancelar devuelve la toma al primer conteo, sin rastro de cantidades.
+    assert client.post(f'{url}/second-count').json() == {'status': 'ABIERTO', 'lines': 4}
+    assert client.put(f'{url}/second-count', json={'lines': [{'line_id': ids['SC-2'], 'quantity': 1}]}).status_code == 200
+    assert client.post(f'{url}/second-count/cancel').status_code == 200
+    assert state()['status'] == 'DISPONIBLE' and lines()['SC-2']['physical_qty'] == 8 and lines()['SC-2']['second_count_qty'] is None
+
+    assert client.post(f'{url}/second-count').status_code == 200
+    assert client.post(f'{url}/second-count').status_code == 409
+    assert lines()['SC-1']['first_count_qty'] is None  # lo exacto no se vuelve a contar
+    outside = client.put(f'{url}/second-count', json={'lines': [{'line_id': ids['SC-1'], 'quantity': 10}]})
+    assert outside.status_code == 400
+    assert client.put(f'{url}/second-count', json={'lines': [{'line_id': ids['SC-2'], 'quantity': -1}]}).status_code == 422
+    saved = client.put(f'{url}/second-count', json={'lines': [{'line_id': ids['SC-2'], 'quantity': 10}]})
+    assert saved.json() == {'lines': 4, 'counted': 1}
+    assert lines()['SC-2']['physical_qty'] == 8  # el avance no cambia la cantidad física
+
+    # Con el segundo conteo abierto no se completa la conciliación.
+    assert client.post(f'{url}/prepare-close').status_code == 409
+    assert client.post(f'{url}/second-count/complete', json={'lines': []}).status_code == 400
+
+    result = client.post(f'{url}/second-count/complete', json={'lines': [
+        {'line_id': ids['SC-3'], 'quantity': 7}, {'line_id': ids['SC-4'], 'quantity': 6},
+        {'line_id': ids['SC-5'], 'quantity': 8, 'notes': 'Caja abierta'}]})
+    assert result.json() == {'status': 'CERRADO', 'lines': 4, 'matched': 1, 'confirmed': 1, 'changed': 2}
+    after = lines()
+    assert {code: line['physical_qty'] for code, line in after.items()} == {'SC-1': 10, 'SC-2': 10, 'SC-3': 7, 'SC-4': 6, 'SC-5': 8}
+    assert after['SC-2']['first_count_qty'] == 8 and after['SC-2']['reason'] == ''
+    assert after['SC-3']['reason'] == 'ERROR DE DESPACHO' and after['SC-3']['notes'] == 'Rack alto'
+    assert after['SC-4']['reason'] == 'FALTANTE'  # pasó de sobrante a faltante
+    assert after['SC-5']['notes'] == '2.º conteo: Caja abierta'
+    assert client.post(f'{url}/second-count').status_code == 409  # una sola vez por toma
+    assert client.put(f'{url}/second-count', json={'lines': []}).status_code == 409
+
+    summary = client.get(f'{url}/summary').json()
+    assert summary['eri'] == 40 and summary['second_count']['status'] == 'CERRADO'
+    # El ERI inicial del tablero sigue siendo el del primer conteo.
+    board = client.get('/api/dashboard/management', params={'audit_id': audit['id']}).json()
+    assert board['current']['initial_eri'] == 20 and board['current']['eri'] == 40
+
+
+def test_second_count_is_not_offered_once_reconciliation_has_decisions(client):
+    warehouse = client.post('/api/warehouses', json={'code': 'SD', 'name': 'Conciliada'}).json()
+    client.post('/api/stock-imports', params={'warehouse_id': warehouse['id']}, files={'file': excel(
+        ['Código', 'Línea', 'Descripción', 'U.M.', 'Cantidad', 'Moneda', 'Costo'], [['SD-1', 'Fajas', 'Faja', 'UND', 5, 'PEN', 2]])})
+    audit = client.post('/api/audits', json={'warehouse_id': warehouse['id'], 'period': '2026-12', 'responsible': 'Kevin'}).json()
+    url = f"/api/audits/{audit['id']}"
+    line = client.get(f'{url}/lines').json()[0]
+    client.post(f'{url}/complete-count', json={'lines': [{'line_id': line['id'], 'physical_qty': 3}]})
+    decision = {'reason': 'FALTANTE', 'condition': 'NORMAL', 'notes': ''}
+    decide = f"/api/audit-lines/{line['id']}/reconciliation"
+
+    # En conciliación, sin decisiones todavía, se puede abrir; mientras tanto no se concilia.
+    assert client.post(f'{url}/second-count').status_code == 200
+    assert client.put(decide, json=decision).status_code == 409
+    assert client.post(f'{url}/prepare-close').status_code == 409
+    assert client.post(f'{url}/second-count/cancel').status_code == 200
+    assert client.put(decide, json=decision).status_code == 200
+    assert client.get(f'{url}/summary').json()['second_count']['status'] == ''
+    assert client.post(f'{url}/second-count').status_code == 409
+
+
+def second_count_audit(client, code, counts, system=10):
+    """Toma general con el primer conteo completo; `counts` es la cantidad contada de cada SKU."""
+    warehouse = client.post('/api/warehouses', json={'code': code, 'name': f'Almacén {code}'}).json()
+    client.post('/api/stock-imports', params={'warehouse_id': warehouse['id']}, files={'file': excel(
+        ['Código', 'Línea', 'Descripción', 'U.M.', 'Cantidad', 'Moneda', 'Costo'],
+        [[f'{code}-{n}', 'Fajas', f'Faja {n}', 'UND', system, 'PEN', 2] for n in range(len(counts))])})
+    audit = client.post('/api/audits', json={'warehouse_id': warehouse['id'], 'period': '2026-12', 'responsible': 'Kevin'}).json()
+    url = f"/api/audits/{audit['id']}"
+    ids = [line['id'] for line in sorted(client.get(f'{url}/lines').json(), key=lambda line: line['snapshot_code'])]
+    done = client.post(f'{url}/complete-count', json={'lines': [
+        {'line_id': line_id, 'physical_qty': qty} for line_id, qty in zip(ids, counts)]})
+    assert done.json()['differences'] == sum(qty != system for qty in counts)
+    return audit, url, ids
+
+
+def test_second_count_accepts_zero_decimals_and_cleared_quantities(client):
+    _, url, ids = second_count_audit(client, 'SE', [8, 9.3, 12], system=10.1)
+    assert client.post(f'{url}/second-count').status_code == 200
+    put = lambda qty: client.put(f'{url}/second-count', json={'lines': [{'line_id': ids[0], 'quantity': qty}]})
+    assert put(0).json()['counted'] == 1  # cero es una cantidad contada
+    assert put(None).json()['counted'] == 0  # borrar la deja pendiente
+    for invalid in ('NaN', 'Infinity', 'x'):
+        assert put(invalid).status_code == 422
+    twice = {'line_id': ids[0], 'quantity': 1}
+    assert client.put(f'{url}/second-count', json={'lines': [twice, twice]}).status_code == 400
+    result = client.post(f'{url}/second-count/complete', json={'lines': [
+        {'line_id': ids[0], 'quantity': 0}, {'line_id': ids[1], 'quantity': 10.1}, {'line_id': ids[2], 'quantity': 12}]})
+    assert result.json() == {'status': 'CERRADO', 'lines': 3, 'matched': 1, 'confirmed': 1, 'changed': 1}
+    after = {line['id']: line for line in client.get(f'{url}/lines').json()}
+    assert after[ids[0]]['physical_qty'] == 0 and after[ids[1]]['difference'] == 0
+
+
+def test_second_count_with_everything_exact_is_not_offered(client):
+    _, url, _ = second_count_audit(client, 'SF', [10, 10])
+    assert client.get(f'{url}/summary').json()['second_count']['status'] == ''
+    assert client.post(f'{url}/second-count').status_code == 409
+
+
+def test_second_count_is_applied_once_when_requests_race(client):
+    audit, url, ids = second_count_audit(client, 'SG', [8, 9])
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        starts = [r.status_code for r in pool.map(lambda _: client.post(f'{url}/second-count'), range(4))]
+    assert sorted(starts) == [200, 409, 409, 409]
+    payload = {'lines': [{'line_id': line_id, 'quantity': 7, 'notes': 'Revisado'} for line_id in ids]}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        ends = [r.status_code for r in pool.map(lambda _: client.post(f'{url}/second-count/complete', json=payload), range(4))]
+    assert sorted(ends) == [200, 409, 409, 409]
+    assert {line['notes'] for line in client.get(f'{url}/lines').json()} == {'2.º conteo: Revisado'}
+    actions = [event['action'] for event in client.get(f'{url}/history').json()]
+    assert actions.count('SEGUNDO_CONTEO_INICIADO') == 1 and actions.count('SEGUNDO_CONTEO') == 2
+
+
+def test_second_count_respects_permissions_and_annulment(client):
+    audit, url, ids = second_count_audit(client, 'SH', [8])
+    with SessionLocal() as db:
+        for name, modules in (('GESTORA', ['audits']), ('LECTORA', ['reports'])):
+            db.add(models.User(username=name, display_name=name, role='USER', password_hash=hash_password('Conteo2026!'), active=True,
+                               must_change_password=False, permissions_json=json.dumps(modules)))
+        db.commit()
+        owner = db.scalar(select(models.User.id).where(models.User.username == 'TESTADMIN'))
+        db.get(models.Audit, audit['id']).assigned_user_id = owner
+        db.commit()
+    assert TestClient(app).post(f'{url}/second-count').status_code == 401
+    for name in ('GESTORA', 'LECTORA'):  # la toma es de otro gestor; sin permiso del módulo
+        with TestClient(app) as other:
+            assert other.post('/api/auth/login', json={'username': name, 'password': 'Conteo2026!'}).status_code == 200
+            assert other.post(f'{url}/second-count').status_code == 403
+    assert client.post(f'{url}/second-count').status_code == 200
+    assert client.post(f'{url}/cancel', json={'reason': 'Creada por error de prueba'}).status_code == 200
+    assert client.put(f'{url}/second-count', json={'lines': [{'line_id': ids[0], 'quantity': 10}]}).status_code == 409
+    assert client.post(f'{url}/second-count/complete', json={'lines': []}).status_code == 409
+    assert client.get(f'{url}/lines').json()[0]['physical_qty'] == 8

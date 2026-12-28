@@ -65,6 +65,33 @@ def available_stock_lines(db: Session, base_id: int):
     ).order_by(Line.id)).all()
 
 
+def _code_key(value):
+    return str(value or "").strip().casefold()
+
+
+def _family_key(value):
+    return " ".join(str(value or "").split()).casefold()
+
+
+def family_overrides(db: Session):
+    """Líneas corregidas en un inventario, por SKU. Mandan sobre las que traiga cualquier carga."""
+    return {_code_key(code): family for code, family in db.execute(
+        select(Product.code, Product.family_override).where(Product.family_override.is_not(None)))}
+
+
+def keep_corrected_families(db: Session, lines):
+    """Pone en las líneas leídas del Excel la línea corregida en inventario; devuelve los SKU que venían con otra."""
+    overrides, kept = family_overrides(db), {}
+    for data in lines:
+        family = overrides.get(_code_key(data["code"]))
+        if family is None:
+            continue
+        if _family_key(data["family"]) != _family_key(family):
+            kept.setdefault(_code_key(data["code"]), {"code": data["code"], "file_family": data["family"], "family": family})
+        data["family"] = family
+    return list(kept.values())
+
+
 def _lock_warehouses(db, warehouse_ids):
     return {warehouse.id: warehouse for warehouse in db.scalars(select(Warehouse).where(
         Warehouse.id.in_(warehouse_ids),
@@ -383,11 +410,13 @@ def preview_stock_import(file: UploadFile = File(...), warehouse_id: int = 0, su
     if not warehouse.active or (sub is not None and not sub.active):
         raise HTTPException(400, "El almacén o subalmacén seleccionado está inactivo.")
     lines, errors = _read_stock_file(file)
+    kept = keep_corrected_families(db, lines)
     current = current_stock_base(db, warehouse_id, subwarehouse_id)
     current_version = {"id": current.id, "version": _version_count(db, warehouse_id, subwarehouse_id,
                                                                      through_id=current.id)} if current else None
     return {"lines": len(lines), "skus": len({line["code"] for line in lines}),
             "error_count": len(errors), "errors": errors[:30],
+            "kept_count": len(kept), "kept_families": kept[:100],
             "current_base": current_version, "next_version": _version_count(db, warehouse_id, subwarehouse_id) + 1}
 
 
@@ -410,6 +439,7 @@ def import_stock(request: Request, file: UploadFile = File(...), warehouse_id: i
         if expected_version != versions + 1:
             raise HTTPException(409, "Cambió el historial de la ubicación. Valida el archivo otra vez.")
 
+    kept = keep_corrected_families(db, lines)
     name = (import_name.strip() or file.filename or "Carga de stock")[:150]
     base = Base(warehouse_id=warehouse_id, subwarehouse_id=subwarehouse_id, import_name=name, is_current=False)
     db.add(base)
@@ -437,7 +467,7 @@ def import_stock(request: Request, file: UploadFile = File(...), warehouse_id: i
     except IntegrityError as exc:
         db.rollback()
         raise HTTPException(409, "La carga coincide con otro cambio de productos. Revisa los códigos y vuelve a validar el archivo.") from exc
-    return {"import_id": base_id, "added": len(lines), "errors": [],
+    return {"import_id": base_id, "added": len(lines), "errors": [], "kept_count": len(kept),
             "warehouse": f"{warehouse.name} / {sub.name}" if sub else warehouse.name}
 
 
@@ -495,6 +525,12 @@ def activate_stock_base(base_id: int, request: Request, db: Session = Depends(ge
     _ensure_no_plan_counting(db, request, base.warehouse_id, base.subwarehouse_id)
     if not db.scalar(select(Line.id).where(Line.stock_import_id == base_id, Line.deleted_at.is_(None)).limit(1).with_for_update()):
         raise HTTPException(409, "La base debe tener al menos una línea para activarse.")
+    # Una base antigua puede traer la línea anterior a la corrección hecha en un inventario.
+    overrides = family_overrides(db)
+    for line in available_stock_lines(db, base_id):
+        family = overrides.get(_code_key(line.code))
+        if family is not None and line.family != family:
+            line.family = family
     _set_current(db, base.warehouse_id, base.subwarehouse_id, base_id)
     db.commit()
     return {"id": base_id}

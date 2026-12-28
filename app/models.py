@@ -40,6 +40,8 @@ class Product(Base):
     alternate_code: Mapped[str] = mapped_column(String(100), default="")
     currency: Mapped[str] = mapped_column(String(10), default="PEN")
     observations: Mapped[str] = mapped_column(Text, default="")
+    # Línea corregida con «Cambiar línea» en un inventario: prevalece sobre la que traigan las cargas de Excel.
+    family_override: Mapped[str | None] = mapped_column(String(100), nullable=True)
 
 class ProductPhoto(Base):
     __tablename__ = "product_photos"
@@ -82,6 +84,10 @@ class Audit(Base):
     plan_line_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     # Gestor asignado a la toma de una línea del plan: solo él (o un administrador) puede modificarla.
     assigned_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Segundo conteo (verificación cruzada de las diferencias antes de conciliar): "" sin realizar, ABIERTO o CERRADO.
+    second_count_status: Mapped[str] = mapped_column(String(10), default="")
+    second_count_by: Mapped[str] = mapped_column(String(120), default="")
+    second_count_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     lines: Mapped[list["AuditLine"]] = relationship(back_populates="audit", cascade="all, delete-orphan")
 
 class AuditLine(Base):
@@ -108,6 +114,10 @@ class AuditLine(Base):
     # Etiquetas impresas durante la toma para el producto y el motivo (SIN_ETIQUETA, DETERIORADA, DATOS_INCORRECTOS).
     labels_printed: Mapped[int] = mapped_column(Integer, default=0)
     label_reason: Mapped[str] = mapped_column(String(30), default="")
+    # Segundo conteo: `first_count_qty` tiene valor solo en los productos que entraron por tener diferencia.
+    first_count_qty: Mapped[float | None] = mapped_column(Float, nullable=True)
+    second_count_qty: Mapped[float | None] = mapped_column(Float, nullable=True)
+    second_count_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     audit: Mapped["Audit"] = relationship(back_populates="lines")
 
 class AuditLog(Base):
@@ -164,8 +174,20 @@ class WarehouseEvaluation(Base):
     score_percent: Mapped[float] = mapped_column(Float, default=0)
     status: Mapped[str] = mapped_column(String(30), default="REGISTRADA")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
-    # Evaluación única de un plan de inventario parcial (se registra al final del plan).
+    # Evaluación única de un plan de inventario parcial (se registra después de cerrar el plan).
     plan_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_by: Mapped[str | None] = mapped_column(String(120), default="", nullable=True)
+
+
+class EvaluationTemplate(Base):
+    """Versión de la lista de criterios de evaluación; rige la más reciente."""
+    __tablename__ = "evaluation_templates"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    groups_json: Mapped[str] = mapped_column(Text)
+    created_by: Mapped[str] = mapped_column(String(120), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class AuditFinding(Base):
@@ -259,7 +281,7 @@ class InventoryPlan(Base):
     max_parallel: Mapped[int] = mapped_column(Integer, default=1)
     responsible: Mapped[str] = mapped_column(String(120), default="")
     observations: Mapped[str] = mapped_column(Text, default="")
-    # ABIERTO -> EVALUACION -> CERRADO | CERRADO_PARCIAL; ANULADO en cualquier momento (administrador).
+    # ABIERTO -> EVALUACION (por cerrar) -> CERRADO | CERRADO_PARCIAL; ANULADO en cualquier momento (administrador).
     status: Mapped[str] = mapped_column(String(20), default="ABIERTO", index=True)
     close_reason: Mapped[str] = mapped_column(Text, default="")
     created_by: Mapped[str] = mapped_column(String(120), default="")

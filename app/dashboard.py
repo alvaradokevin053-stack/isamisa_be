@@ -166,10 +166,10 @@ def current_stock(db, warehouse_id, subwarehouse_id, family, sku, category):
         if abs(float(qty or 0)) <= 1e-9:
             continue  # Un SKU con stock 0 no forma parte del inventario a contar.
         if not category or category == (group or "Sin categoría"):
-            families.add(stock_family or "Sin familia")
-        if not family or family == (stock_family or "Sin familia"):
+            families.add(stock_family or "Sin línea")
+        if not family or family == (stock_family or "Sin línea"):
             categories.add(group or "Sin categoría")
-        if (family and family != (stock_family or "Sin familia")) or (category and category != (group or "Sin categoría")):
+        if (family and family != (stock_family or "Sin línea")) or (category and category != (group or "Sin categoría")):
             continue
         skus.add(code)
         if sku and sku != code.casefold():
@@ -311,7 +311,7 @@ def management_dashboard(
         code_col = func.coalesce(func.nullif(AuditLine.snapshot_code, ""), Product.code)
         snapshot = func.nullif(AuditLine.snapshot_code, "").is_not(None)
         family_col = func.coalesce(
-            func.nullif(case((snapshot, AuditLine.snapshot_family), else_=Product.family), ""), "Sin familia")
+            func.nullif(case((snapshot, AuditLine.snapshot_family), else_=Product.family), ""), "Sin línea")
         unit_col = func.coalesce(case((snapshot, AuditLine.snapshot_unit), else_=Product.unit), "")
         category_col = func.coalesce(func.nullif(Product.category, ""), "Sin categoría")
         line_query = (select(AuditLine.id, AuditLine.audit_id, AuditLine.product_id, AuditLine.system_qty,
@@ -418,7 +418,7 @@ def management_dashboard(
             ~func.upper(func.trim(func.coalesce(Product.category, ""))).in_(NON_INVENTORY),
             ~func.upper(func.trim(func.coalesce(Product.unit, ""))).in_(NON_INVENTORY))
         if family:
-            catalog = catalog.where(func.coalesce(func.nullif(Product.family, ""), "Sin familia") == family)
+            catalog = catalog.where(func.coalesce(func.nullif(Product.family, ""), "Sin línea") == family)
         if category:
             catalog = catalog.where(func.coalesce(func.nullif(Product.category, ""), "Sin categoría") == category)
         if sku:

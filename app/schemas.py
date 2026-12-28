@@ -105,6 +105,7 @@ class AuditOut(BaseModel):
     plan_line_id: Optional[int] = None
     # Gestor de la toma de una línea del plan; las demás tomas no tienen gestor asignado.
     assigned_user_id: Optional[int] = None
+    second_count_status: Optional[str] = None
     model_config = ConfigDict(from_attributes=True)
 
     @field_serializer("created_at", "snapshot_at", "closed_at", "cancelled_at")
@@ -144,6 +145,10 @@ class AuditLineOut(AuditLineIn):
     eri: Optional[float] = None
     labels_printed: int = 0
     label_reason: str = ""
+    # Segundo conteo: cantidad del primero y del segundo, solo en los productos que se verificaron.
+    first_count_qty: Optional[float] = None
+    second_count_qty: Optional[float] = None
+    second_count_notes: Optional[str] = None
     model_config = ConfigDict(from_attributes=True)
 
     @field_validator("labels_printed", mode="before")
@@ -170,6 +175,8 @@ class AuditLineFamilyChange(BaseModel):
     """Cambio de línea (familia) de un SKU mal clasificado durante el conteo."""
     family: str = Field(min_length=1, max_length=100)
     reason: str = Field(min_length=1, max_length=300)
+    # La línea no existe todavía: se registra con este SKU.
+    new_line: bool = False
 
 
 class AuditLabelBatch(BaseModel):
@@ -207,6 +214,16 @@ class AuditCountItem(BaseModel):
 
 class AuditCountBatch(BaseModel):
     lines: list[AuditCountItem] = Field(default_factory=list)
+
+
+class SecondCountItem(BaseModel):
+    line_id: int
+    quantity: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    notes: str = Field(default="", max_length=500)
+
+
+class SecondCountBatch(BaseModel):
+    lines: list[SecondCountItem] = Field(default_factory=list)
 
 
 class AuditFindingIn(BaseModel):
