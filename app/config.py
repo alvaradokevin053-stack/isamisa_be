@@ -14,6 +14,8 @@ class Settings(BaseSettings):
     auth_cookie_secure: bool = False
     # Minutos sin actividad tras los cuales la sesión se cierra y se pide ingresar de nuevo.
     session_idle_minutes: int = 10
+    # Carpeta de las fotos de catálogo; vacío = backend/product_photos.
+    product_photos_dir: str = ""
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     @property

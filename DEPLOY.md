@@ -2,7 +2,7 @@
 
 Funciona en cualquier servidor Linux con Docker Engine, Docker Compose v2 y el Caddy compartido en `/opt/caddy` (red Docker externa `caddy`).
 
-- `isamisa_be` (`~/isamisa/isamisa_be`): API FastAPI (alias `isamisa-api:8000`), MySQL 8.4 y volumen `isamisa_audit-uploads`.
+- `isamisa_be` (`~/isamisa/isamisa_be`): API FastAPI (alias `isamisa-api:8000`), MySQL 8.4 y volúmenes `isamisa_audit-uploads` (evidencias), `isamisa_rq-uploads` (adjuntos RQ) e `isamisa_product-photos` (fotos de catálogo).
 - `isamisa_fe` (`~/isamisa/isamisa_fe`): SPA React servido con Nginx (alias `isamisa-web:8080`) y sitio `/opt/caddy/sites/isamisa.caddy`.
 
 ## 1. Variables de entorno en el servidor
@@ -35,3 +35,14 @@ En `crontab -e` del servidor:
 ```cron
 0 4 * * * $HOME/isamisa/isamisa_be/scripts/backup.sh >> $HOME/isamisa/isamisa_be/backups/backup.log 2>&1
 ```
+
+## 5. Fotos de catálogo fuera de MySQL (una sola vez)
+
+Desde esta versión las fotos de catálogo se guardan como archivos en el volumen `isamisa_product-photos` y la tabla `product_photos` solo guarda su ruta (`stored_path`). Las fotos antiguas siguen viéndose desde la base hasta moverlas:
+
+1. Haz una copia: `scripts/backup.sh`.
+2. Revisa cuántas fotos faltan (no cambia nada): `docker compose exec api python -m app.migrate_product_photos`
+3. Muévelas (se puede con la API en marcha y repetir sin riesgo): `docker compose exec api python -m app.migrate_product_photos --apply`
+4. Para que MySQL devuelva el espacio al disco, en un horario de poco uso: `docker compose exec api python -m app.migrate_product_photos --optimize --apply`
+
+La columna `image` queda vacía y se eliminará más adelante, cuando las fotos pasen a un bucket (OVH Object Storage o S3): ver `app/file_storage.py`.

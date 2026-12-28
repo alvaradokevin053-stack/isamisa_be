@@ -305,6 +305,100 @@ def test_catalog_photos_and_evidence_are_stored_and_managed_independently(client
         assert auditor.post(gallery_url, files={'file': ('otra.jpg', catalog_image, 'image/jpeg')}).status_code == 403
 
 
+def photo_files(root):
+    return sorted(path.relative_to(root).as_posix() for path in root.rglob('*') if path.is_file())
+
+
+def test_catalog_photos_live_on_disk_and_the_database_keeps_only_their_path(client, monkeypatch, tmp_path):
+    from app.file_storage import LocalFileStorage
+    storage = LocalFileStorage(tmp_path / 'photos')
+    monkeypatch.setattr(api_module, 'PHOTO_STORAGE', storage)
+    monkeypatch.setattr(api_module, 'AUDIT_UPLOADS', tmp_path)
+    with SessionLocal() as db:
+        product = models.Product(code='SKU-FOTO', description='Producto con foto')
+        db.add(product)
+        db.commit()
+        product_id = product.id
+    image = b'\xff\xd8\xff' + b'x' * 5000 + b'\xff\xd9'
+    gallery_url = f'/api/products/{product_id}/photos'
+
+    created = client.post(gallery_url, files={'file': ('foto.jpg', image, 'image/jpeg')})
+    assert created.status_code == 201, created.text
+    with SessionLocal() as db:
+        row = db.execute(select(models.ProductPhoto.stored_path, models.ProductPhoto.image)).one()
+    assert row.image == b'' and photo_files(storage.root) == [row.stored_path]
+    assert (storage.root / row.stored_path).read_bytes() == image
+    served = client.get(client.get(gallery_url).json()[0]['url'])
+    assert served.content == image and served.headers['content-type'] == 'image/jpeg'
+    assert 'max-age=3600' in served.headers['cache-control']
+
+    # Una foto rechazada no deja archivo, y si la transacción falla después de guardarla, se borra.
+    assert client.post(gallery_url, files={'file': ('foto.png', b'no es jpeg', 'image/png')}).status_code == 422
+    warehouse = client.post('/api/warehouses', json={'name': 'Central'}).json()
+    audit = client.post('/api/audits', json={
+        'warehouse_id': warehouse['id'], 'period': '2026-12', 'audit_type': 'SELECTIVA',
+    }).json()
+    line = client.post(f"/api/audits/{audit['id']}/products", json={'code': 'SKU-TOMA', 'description': 'x'}).json()
+    rejected = client.post('/api/audit-evidence', params={'audit_id': audit['id'], 'audit_line_id': line['id']},
+                           files={'catalog_photo': ('c.jpg', image, 'image/jpeg'), 'file': ('virus.exe', b'x', 'x')},
+                           data={'observation': 'Caja abierta'})
+    assert rejected.status_code == 400
+    assert client.get(f"/api/products/{line['product_id']}/photos").json() == []
+    assert photo_files(storage.root) == [row.stored_path]
+
+    assert client.delete(f"/api/product-photos/{created.json()['id']}").status_code == 204
+    assert client.get(gallery_url).json() == [] and photo_files(storage.root) == []
+
+
+def test_legacy_catalog_photos_are_served_and_moved_out_of_the_database(client, monkeypatch, tmp_path, capsys):
+    from app import migrate_product_photos
+    from app.file_storage import LocalFileStorage
+    storage = LocalFileStorage(tmp_path / 'photos')
+    monkeypatch.setattr(api_module, 'PHOTO_STORAGE', storage)
+    monkeypatch.setattr(migrate_product_photos, 'product_photo_storage', lambda: storage)
+    legacy = [b'\xff\xd8\xff' + bytes([n]) * 300 + b'\xff\xd9' for n in range(3)]
+    with SessionLocal() as db:
+        product = models.Product(code='SKU-OLD', description='Producto antiguo')
+        db.add(product)
+        db.flush()
+        photos = [models.ProductPhoto(product_id=product.id, image=blob, is_primary=n == 0) for n, blob in enumerate(legacy)]
+        db.add_all(photos + [models.ProductPhoto(product_id=product.id, image=b'')])
+        db.commit()
+        ids = [photo.id for photo in photos]
+    assert [client.get(f'/api/product-photos/{pid}/file').content for pid in ids] == legacy
+
+    assert migrate_product_photos.main([]) == 0  # solo informa
+    assert 'Pendientes en la base: 4' in capsys.readouterr().out and photo_files(storage.root) == []
+
+    assert migrate_product_photos.main(['--apply']) == 1  # la fila vacía se informa y se deja igual
+    with SessionLocal() as db:
+        rows = db.execute(select(models.ProductPhoto.id, models.ProductPhoto.stored_path, models.ProductPhoto.image)
+                          .where(models.ProductPhoto.id.in_(ids)).order_by(models.ProductPhoto.id)).all()
+    assert all(row.image == b'' for row in rows)
+    assert photo_files(storage.root) == sorted(row.stored_path for row in rows)
+    assert [client.get(f'/api/product-photos/{pid}/file').content for pid in ids] == legacy
+
+    assert migrate_product_photos.main(['--apply']) == 1  # repetirlo no duplica archivos
+    assert len(photo_files(storage.root)) == 3
+
+
+def test_catalog_photo_paths_cannot_leave_the_photo_folder(client, monkeypatch, tmp_path):
+    from app.file_storage import LocalFileStorage
+    (tmp_path / 'secreto.jpg').write_bytes(b'no')
+    monkeypatch.setattr(api_module, 'PHOTO_STORAGE', LocalFileStorage(tmp_path / 'photos'))
+    with SessionLocal() as db:
+        product = models.Product(code='SKU-X', description='x')
+        db.add(product)
+        db.flush()
+        photo = models.ProductPhoto(product_id=product.id, stored_path='../secreto.jpg')
+        db.add(photo)
+        db.commit()
+        photo_id = photo.id
+    assert client.get(f'/api/product-photos/{photo_id}/file').status_code == 404
+    assert client.delete(f'/api/product-photos/{photo_id}').status_code == 204
+    assert (tmp_path / 'secreto.jpg').exists()
+
+
 def excel(headers, rows):
     book = Workbook()
     sheet = book.active

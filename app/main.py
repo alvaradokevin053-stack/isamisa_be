@@ -15,6 +15,7 @@ import secrets
 from openpyxl import load_workbook
 from .config import settings
 from .database import Base, engine, get_db, SessionLocal
+from .file_storage import product_photo_storage
 from .dashboard import ANNULLED, router as dashboard_router, record_initial_count
 from . import models, schemas, rq_models  # noqa: F401  (rq_models registra las tablas del módulo RQ)
 from .rq import router as rq_router
@@ -82,6 +83,8 @@ ensure_compatibility_columns("stock_imports", {
     "is_current": "BOOLEAN", "deleted_at": "DATETIME", "deleted_by": "VARCHAR(40)",
 })
 ensure_compatibility_columns("stock_lines", {"deleted_at": "DATETIME"})
+# Las fotos de catálogo pasan a archivos: la fila guarda solo su clave de almacenamiento.
+ensure_compatibility_columns("product_photos", {"stored_path": "VARCHAR(255)"})
 # Compatibility migration for existing local SQLite installations.
 if engine.dialect.name == "sqlite":
     with engine.begin() as conn:
@@ -792,7 +795,13 @@ def list_product_photos(product_id: int, db: Session = Depends(get_db)):
              "created_at": photo.created_at, "url": f"/api/product-photos/{photo.id}/file"} for photo in photos]
 
 
+PHOTO_STORAGE = product_photo_storage()
+PHOTO_CACHE = {"Cache-Control": "private, max-age=3600"}
+
+
 def add_product_photo(db: Session, product_id: int, file: UploadFile, note: str):
+    """Guarda el archivo y agrega la fila sin confirmar. Si la transacción no se confirma,
+    quien llama debe borrar el archivo con PHOTO_STORAGE.delete(photo.stored_path)."""
     image = file.file.read(2 * 1024 * 1024 + 1)
     if len(image) > 2 * 1024 * 1024:
         raise HTTPException(413, "La foto de catálogo supera el límite de 2 MB.")
@@ -802,7 +811,8 @@ def add_product_photo(db: Session, product_id: int, file: UploadFile, note: str)
         raise HTTPException(404, "Producto no encontrado.")
     existing = db.scalar(select(models.ProductPhoto.id).where(models.ProductPhoto.product_id == product_id)
                          .limit(1).with_for_update())
-    photo = models.ProductPhoto(product_id=product_id, image=image, note=note, is_primary=existing is None)
+    stored_path = PHOTO_STORAGE.save(image, "jpg")
+    photo = models.ProductPhoto(product_id=product_id, stored_path=stored_path, note=note, is_primary=existing is None)
     db.add(photo)
     return photo
 
@@ -815,16 +825,27 @@ def create_product_photo(product_id: int, file: UploadFile = File(...), observat
         raise HTTPException(422, "La observación puede tener hasta 1000 caracteres.")
     begin_sqlite_write(db)
     photo = add_product_photo(db, product_id, file, note)
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        PHOTO_STORAGE.delete(photo.stored_path)
+        raise
     return {"id": photo.id}
 
 
 @app.get("/api/product-photos/{photo_id}/file")
 def product_photo_file(photo_id: int, db: Session = Depends(get_db)):
-    image = db.scalar(select(models.ProductPhoto.image).where(models.ProductPhoto.id == photo_id))
-    if image is None:
+    stored_path = db.execute(select(models.ProductPhoto.stored_path).where(models.ProductPhoto.id == photo_id)).first()
+    if stored_path is None:
         raise HTTPException(404, "Foto de catálogo no encontrada.")
-    return Response(image, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+    if stored_path[0]:
+        return PHOTO_STORAGE.response(stored_path[0], "image/jpeg", PHOTO_CACHE)
+    # Foto antigua aún no movida por `python -m app.migrate_product_photos`.
+    image = db.scalar(select(models.ProductPhoto.image).where(models.ProductPhoto.id == photo_id))
+    if not image:
+        raise HTTPException(404, "Foto de catálogo no encontrada.")
+    return Response(image, media_type="image/jpeg", headers=PHOTO_CACHE)
 
 
 def lock_product_photo(photo_id: int, db: Session):
@@ -858,8 +879,11 @@ def delete_product_photo(photo_id: int, db: Session = Depends(get_db)):
                                   models.ProductPhoto.id != photo_id).order_by(models.ProductPhoto.id.desc()).limit(1).with_for_update())
         if replacement is not None:
             replacement.is_primary = True
+    stored_path = photo.stored_path
     db.delete(photo)
     db.commit()
+    # El archivo se borra solo cuando la fila ya no existe: nunca queda una foto apuntando a nada.
+    PHOTO_STORAGE.delete(stored_path)
 
 @app.put("/api/products/{product_id}", response_model=schemas.ProductOut)
 def update_product(product_id: int, payload: schemas.ProductIn, db: Session = Depends(get_db)):
@@ -2130,13 +2154,12 @@ def upload_evidence(warehouse_id:int|None=None, finding_id:int|None=None, audit_
         warehouse_id = audit.warehouse_id
     if warehouse_id is None or not db.get(models.Warehouse,warehouse_id): raise HTTPException(404,"Almacén no encontrado")
     if finding_id and not db.get(models.AuditFinding,finding_id): raise HTTPException(404,"Hallazgo no encontrado")
-    photo = None
-    if catalog_photo is not None:
-        photo = add_product_photo(db, line.product_id, catalog_photo, note)
-        db.add(models.AuditLog(audit_id=audit.id, audit_line_id=line.id, actor=user.username,
-                              action="AGREGAR_FOTO_CATALOGO", details=f"Foto de catálogo guardada para {line.snapshot_code}"))
-    dest = evidence = None
+    photo = dest = evidence = None
     try:
+        if catalog_photo is not None:
+            photo = add_product_photo(db, line.product_id, catalog_photo, note)
+            db.add(models.AuditLog(audit_id=audit.id, audit_line_id=line.id, actor=user.username,
+                                  action="AGREGAR_FOTO_CATALOGO", details=f"Foto de catálogo guardada para {line.snapshot_code}"))
         if file is not None:
             safe = PureWindowsPath(file.filename or "evidence").name
             if not safe.lower().endswith(('.jpg','.jpeg','.png','.webp','.pdf','.doc','.docx','.xlsx')):
@@ -2160,6 +2183,8 @@ def upload_evidence(warehouse_id:int|None=None, finding_id:int|None=None, audit_
         db.rollback()
         if dest is not None:
             dest.unlink(missing_ok=True)
+        if photo is not None:
+            PHOTO_STORAGE.delete(photo.stored_path)
         raise
     return {"id": evidence.id if evidence else None, "catalog_photo_id": photo.id if photo else None}
 

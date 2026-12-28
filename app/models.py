@@ -45,7 +45,13 @@ class ProductPhoto(Base):
     __tablename__ = "product_photos"
     id: Mapped[int] = mapped_column(primary_key=True)
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id"), index=True)
-    image: Mapped[bytes] = mapped_column(LargeBinary().with_variant(MEDIUMBLOB, "mysql"))
+    # Clave del archivo en el almacenamiento de fotos (app/file_storage.py); la foto ya no vive en la base.
+    stored_path: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Columna heredada: las fotos antiguas guardaban aquí sus bytes. Las nuevas la dejan vacía (b"", válido
+    # también en bases donde la columna sigue siendo NOT NULL) y `python -m app.migrate_product_photos` mueve
+    # las antiguas a archivos. Diferida: no se carga salvo que se pida.
+    image: Mapped[bytes | None] = mapped_column(LargeBinary().with_variant(MEDIUMBLOB, "mysql"), nullable=True,
+                                                default=b"", deferred=True)
     note: Mapped[str] = mapped_column(Text, default="")
     is_primary: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

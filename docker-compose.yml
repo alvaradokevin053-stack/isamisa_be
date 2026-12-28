@@ -29,6 +29,7 @@ services:
     volumes:
       - audit-uploads:/app/audit_uploads
       - rq-uploads:/app/rq_uploads
+      - product-photos:/app/product_photos
     depends_on:
       mysql:
         condition: service_healthy
@@ -66,3 +67,4 @@ volumes:
   mysql-data:
   audit-uploads:
   rq-uploads:
+  product-photos:
