@@ -43,6 +43,30 @@ class Product(Base):
     # Línea corregida con «Cambiar línea» en un inventario: prevalece sobre la que traigan las cargas de Excel.
     family_override: Mapped[str | None] = mapped_column(String(100), nullable=True)
 
+class ProductFamily(Base):
+    """Línea creada en Data Maestras. Las demás existen por los SKU que las llevan (`Product.family`)."""
+    __tablename__ = "product_families"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), unique=True)
+    created_by: Mapped[str] = mapped_column(String(120), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ProductFamilyChange(Base):
+    """Historial de cambios de línea: qué SKU, de qué línea a cuál, por qué, quién y desde dónde."""
+    __tablename__ = "product_family_changes"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    product_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    code: Mapped[str] = mapped_column(String(60), index=True)
+    description: Mapped[str] = mapped_column(String(250), default="")
+    from_family: Mapped[str] = mapped_column(String(100), default="")
+    to_family: Mapped[str] = mapped_column(String(100), default="")
+    reason: Mapped[str] = mapped_column(String(300), default="")
+    origin: Mapped[str] = mapped_column(String(60), default="")
+    created_by: Mapped[str] = mapped_column(String(120), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
 class ProductPhoto(Base):
     __tablename__ = "product_photos"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -316,6 +340,23 @@ class InventoryPlanLine(Base):
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     counted: Mapped[int] = mapped_column(Integer, default=0)
     exact: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class CarriedCount(Base):
+    """Conteo de un SKU que pasó a una línea pendiente del plan: se registra en la toma de esa línea al iniciarla."""
+    __tablename__ = "inventory_carried_counts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    plan_id: Mapped[int] = mapped_column(ForeignKey("inventory_plans.id"), index=True)
+    product_id: Mapped[int] = mapped_column(ForeignKey("products.id"), index=True)
+    physical_qty: Mapped[float | None] = mapped_column(Float, nullable=True)
+    reason: Mapped[str] = mapped_column(String(80), default="")
+    condition: Mapped[str] = mapped_column(String(30), default="NORMAL")
+    notes: Mapped[str] = mapped_column(Text, default="")
+    location_code: Mapped[str] = mapped_column(String(80), default="")
+    lot: Mapped[str] = mapped_column(String(80), default="")
+    counted_by: Mapped[str] = mapped_column(String(120), default="")
+    source: Mapped[str] = mapped_column(String(200), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class InventoryPlanLog(Base):

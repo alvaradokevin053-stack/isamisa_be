@@ -184,6 +184,8 @@ def doc_key(doc_type: str, series: str, number: str) -> str:
 def doc_label(rq: m.Rq) -> str:
     if rq.doc_type == "NT":
         return f"NT {rq.nt_number or rq.doc_number}"
+    if rq.doc_type == "MRP":
+        return f"MRP {rq.related_documents} · {rq.doc_number}"
     return f"GR {rq.doc_series}-{rq.doc_number}".replace(" -", " ")
 
 

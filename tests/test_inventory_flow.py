@@ -1156,7 +1156,8 @@ def test_stock_import_versions_and_current_base_are_scoped_to_location(client):
     assert current.status_code == 200, current.text
     assert current.json()['version'] == 2
     assert [line['code'] for line in current.json()['lines']] == ['A-1', 'B-1']
-    assert current.json()['lines'][0]['description'] == 'Producto actualizado'
+    assert current.json()['lines'][0]['description'] == 'Producto original'  # la descripción del sistema se conserva
+    assert current.json()['lines'][0]['unit_cost'] == 12
     assert current.json()['lines'][1]['currency'] == 'USD'
 
     sub_current = client.get('/api/stock-imports/current', params={
@@ -1957,13 +1958,13 @@ def test_line_corrected_in_an_inventory_wins_over_later_stock_files(client):
     # El archivo nuevo trae la línea antigua: la vista previa lo avisa y la carga conserva la corregida.
     newer = [['sku-1', 'ACEROS', 'Impulsor', 'UND', 9, 'PEN', 4], ['SKU-2', 'PERFILES', 'Platina', 'UND', 1, 'PEN', 3]]
     preview = load(newer, '/preview').json()
-    assert preview['kept_count'] == 1
-    assert preview['kept_families'] == [{'code': 'sku-1', 'file_family': 'ACEROS', 'family': 'BOMBAS'}]
-    newer[0][0] = 'SKU-1'
+    assert preview['kept_count'] == 2
+    assert preview['kept_families'] == [{'code': 'SKU-1', 'file_family': 'ACEROS', 'family': 'BOMBAS'},
+                                        {'code': 'SKU-2', 'file_family': 'PERFILES', 'family': 'ACEROS'}]
     second = load(newer).json()
-    assert second['kept_count'] == 1
-    # Solo se conserva la línea; el stock y las líneas sin corrección salen del archivo.
-    assert families(second['import_id']) == {'SKU-1': ('BOMBAS', 9), 'SKU-2': ('PERFILES', 1)}
+    assert second['kept_count'] == 2
+    # La línea del sistema manda siempre, corregida o no; el stock sale del archivo.
+    assert families(second['import_id']) == {'SKU-1': ('BOMBAS', 9), 'SKU-2': ('ACEROS', 1)}
     assert families(old)['SKU-1'] == ('ACEROS', 5)
     assert client.post(f'/api/stock-imports/{old}/activate').status_code == 200
     assert families(old)['SKU-1'] == ('BOMBAS', 5)

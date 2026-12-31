@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlparse
 
 from fastapi import HTTPException
 from openpyxl import load_workbook
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from . import models
@@ -232,7 +232,9 @@ def find_existing(db: Session, doc: dict) -> tuple[m.Rq | None, str]:
             return db.get(m.Rq, linked.rq_id), "DUPLICADO"
     nt = norm_text(doc.get("nt_number"))
     if nt:
-        rq = db.scalar(select(m.Rq).where(m.Rq.nt_number == nt, m.Rq.status != "ANULADO"))
+        # Una orden generada por el MRP se reconoce por su número de RQ o de picking.
+        rq = db.scalar(select(m.Rq).where(or_(m.Rq.nt_number == nt, and_(m.Rq.doc_type == "MRP", or_(m.Rq.number == nt, m.Rq.doc_number == nt))),
+                                          m.Rq.status != "ANULADO"))
         if rq:
             return rq, "VINCULABLE" if doc.get("doc_type") == "GR" else "DUPLICADO"
     return None, ""

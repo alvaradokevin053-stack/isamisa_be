@@ -124,7 +124,8 @@ def test_full_flow_partial_picking_packing_labels_dispatch_and_close():
     picking_id = first.json()["picking_id"]
     picking = oper.get(f"/api/rq/pickings/{picking_id}").json()
     lines = {line["code"]: line for line in picking["lines"]}
-    assert lines["000125"]["primary_location"] == "A-01-02" and lines["000125"]["stock_system"] == 40
+    # Guía emitida antes de la carga: el ERP ya restó sus 20, que siguen en el estante junto a los 40 registrados.
+    assert lines["000125"]["primary_location"] == "A-01-02" and lines["000125"]["stock_system"] == 60
     assert oper2.put(f"/api/rq/pickings/{picking_id}", json={"lines": []}).status_code == 403
     # Check de totalidad y cantidad parcial sin motivo.
     saved = oper.put(f"/api/rq/pickings/{picking_id}", json={"lines": [

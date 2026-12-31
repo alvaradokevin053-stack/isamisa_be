@@ -34,6 +34,8 @@ STOCK_HEADERS = {
 }
 REQUIRED_HEADERS = {"code": "Código", "family": "Línea", "description": "Descripción", "unit": "U.M.",
                     "quantity": "Cantidad", "currency": "Moneda", "unit_cost": "Costo"}
+PRICE_JUMP = 0.5     # un precio que varía más de 50 % se avisa antes de confirmar
+PREVIEW_ROWS = 100   # filas de detalle por grupo en la vista previa
 
 
 def _location_scope(warehouse_id, subwarehouse_id):
@@ -73,23 +75,100 @@ def _family_key(value):
     return " ".join(str(value or "").split()).casefold()
 
 
-def family_overrides(db: Session):
-    """Líneas corregidas en un inventario, por SKU. Mandan sobre las que traiga cualquier carga."""
-    return {_code_key(code): family for code, family in db.execute(
-        select(Product.code, Product.family_override).where(Product.family_override.is_not(None)))}
+def load_products(db: Session) -> dict[str, models.Product]:
+    """Maestro completo por código, sin distinguir mayúsculas: una sola consulta en vez de una por fila."""
+    return {_code_key(product.code): product for product in db.scalars(select(Product))}
 
 
-def keep_corrected_families(db: Session, lines):
-    """Pone en las líneas leídas del Excel la línea corregida en inventario; devuelve los SKU que venían con otra."""
-    overrides, kept = family_overrides(db), {}
+def system_family(product) -> str:
+    """Línea de un SKU en el sistema: es la que manda; las cargas de Excel nunca la cambian."""
+    return " ".join((product.family_override or product.family or "").split()) if product else ""
+
+
+def merge_with_master(products, lines, current_lines=()):
+    """Regla única de carga: el SKU nuevo entra con los datos del archivo; al que ya existe solo le llegan stock y precio.
+
+    Deja cada fila leída con los datos definitivos (línea, descripción y unidad del sistema; un precio vacío o en cero no
+    borra el registrado) y devuelve lo que cambiaría frente al maestro y a la base vigente de la ubicación.
+    """
+    names, places = {}, defaultdict(set)
+    for product in products.values():
+        names.setdefault(_family_key(system_family(product)), system_family(product))
+    before, rows_per_sku = defaultdict(float), defaultdict(int)
+    for line in current_lines:
+        before[_code_key(line.code)] += line.quantity
+        places[_code_key(line.code)].add(line.location_code or "")
     for data in lines:
-        family = overrides.get(_code_key(data["code"]))
-        if family is None:
-            continue
-        if _family_key(data["family"]) != _family_key(family):
-            kept.setdefault(_code_key(data["code"]), {"code": data["code"], "file_family": data["family"], "family": family})
-        data["family"] = family
-    return list(kept.values())
+        rows_per_sku[_code_key(data["code"])] += 1
+
+    after, fresh = defaultdict(float), {}
+    new, prices, kept, units = [], {}, {}, {}
+    for data in lines:
+        key = _code_key(data["code"])
+        product = products.get(key)
+        after[key] += data["quantity"]
+        if product is None:
+            data["family"] = names.setdefault(_family_key(data["family"]), " ".join(data["family"].split()))
+            data["unit"], data["currency"] = data["unit"] or "UND", data["currency"] or "PEN"
+            first = fresh.get(key)
+            if first is None:
+                fresh[key] = data
+                new.append(data)
+            else:  # Otra fila (ubicación o lote) del mismo SKU nuevo.
+                data.update({field: first[field] for field in ("code", "family", "description", "unit")})
+        else:
+            family = system_family(product)
+            if family and _family_key(data["family"]) not in ("", _family_key(family)):
+                kept.setdefault(key, {"code": product.code, "file_family": data["family"], "family": family})
+            if data["unit"] and product.unit and data["unit"].casefold() != product.unit.casefold():
+                units.setdefault(key, {"code": product.code, "description": product.description,
+                                       "file_unit": data["unit"], "unit": product.unit})
+            data["code"] = product.code
+            data["family"] = family or " ".join(data["family"].split())
+            data["description"] = product.description or data["description"]
+            data["unit"] = product.unit or data["unit"] or "UND"
+            if data["unit_cost"] > 0:
+                data["currency"] = data["currency"] or product.currency or "PEN"
+                old, currency = product.unit_cost or 0, product.currency or "PEN"
+                if abs(data["unit_cost"] - old) > 0.00005 or data["currency"] != currency:
+                    prices[key] = {"code": product.code, "description": product.description, "before": old,
+                                   "after": data["unit_cost"], "currency_before": currency, "currency": data["currency"],
+                                   "jump": old > 0 and (data["currency"] != currency
+                                                        or abs(data["unit_cost"] - old) / old > PRICE_JUMP)}
+                else:
+                    prices.pop(key, None)
+            else:
+                data["unit_cost"], data["currency"] = product.unit_cost or 0, product.currency or "PEN"
+        if not data["location_code"] and rows_per_sku[key] == 1 and len(places[key]) == 1:
+            data["location_code"] = next(iter(places[key]))
+
+    def described(key):
+        product = products.get(key)
+        return {"code": product.code, "description": product.description} if product else {"code": key.upper(), "description": ""}
+
+    stock = [{**described(key), "before": before.get(key, 0), "after": quantity} for key, quantity in after.items()
+             if key not in fresh and abs(quantity - before.get(key, 0)) > 1e-9]
+    missing = [{**described(key), "before": quantity, "after": 0} for key, quantity in before.items() if key not in after]
+    changed = {_code_key(item["code"]) for item in stock} | set(prices) | set(fresh)
+    return {"new": new, "stock": stock, "prices": list(prices.values()), "kept": list(kept.values()),
+            "units": list(units.values()), "missing": missing, "same": len(after) - len(changed)}
+
+
+def save_products(db: Session, products, lines):
+    """Guarda en el maestro lo que resolvió `merge_with_master`: crea los SKU nuevos y actualiza el precio del resto."""
+    for data in lines:
+        key = _code_key(data["code"])
+        product = products.get(key)
+        if product is None:
+            product = products[key] = Product(code=data["code"])
+            db.add(product)
+        product.family, product.description, product.unit = data["family"], data["description"], data["unit"]
+        product.unit_cost, product.currency = data["unit_cost"], data["currency"]
+
+
+def merge_counts(changes) -> dict:
+    return {"new_count": len(changes["new"]), "stock_count": len(changes["stock"]), "price_count": len(changes["prices"]),
+            "same_count": changes["same"], "kept_count": len(changes["kept"])}
 
 
 def _lock_warehouses(db, warehouse_ids):
@@ -210,6 +289,9 @@ def _header(value):
 
 
 def _parse_stock_row(values):
+    # Un código numérico guardado con decimales en Excel (300001.0) es el mismo SKU 300001.
+    values = {key: int(value) if key == "code" and isinstance(value, float) and value.is_integer() else value
+              for key, value in values.items()}
     data = {key: str(value).strip() if value is not None else "" for key, value in values.items()}
     if not data["code"]:
         raise ValueError("Falta el código SKU.")
@@ -218,9 +300,9 @@ def _parse_stock_row(values):
         if len(data[field]) > limit:
             label = REQUIRED_HEADERS.get(field, "Ubicación" if field == "location_code" else "Lote")
             raise ValueError(f"{label} supera los {limit} caracteres.")
-    data["unit"] = data["unit"] or "UND"
-    data["currency"] = (data["currency"] or "PEN").upper()
-    if data["currency"] not in ("PEN", "USD", "EUR"):
+    # Unidad y moneda vacías las completa `merge_with_master` con las del sistema.
+    data["currency"] = data["currency"].upper()
+    if data["currency"] and data["currency"] not in ("PEN", "USD", "EUR"):
         raise ValueError("Moneda debe ser PEN, USD o EUR.")
     for field in ("quantity", "unit_cost"):
         try:
@@ -410,13 +492,23 @@ def preview_stock_import(file: UploadFile = File(...), warehouse_id: int = 0, su
     if not warehouse.active or (sub is not None and not sub.active):
         raise HTTPException(400, "El almacén o subalmacén seleccionado está inactivo.")
     lines, errors = _read_stock_file(file)
-    kept = keep_corrected_families(db, lines)
     current = current_stock_base(db, warehouse_id, subwarehouse_id)
+    skus = len({_code_key(line["code"]) for line in lines})
+    changes = merge_with_master(load_products(db), lines, available_stock_lines(db, current.id) if current else ())
+    missing = sorted(changes["missing"], key=lambda item: -abs(item["before"]))
     current_version = {"id": current.id, "version": _version_count(db, warehouse_id, subwarehouse_id,
                                                                      through_id=current.id)} if current else None
-    return {"lines": len(lines), "skus": len({line["code"] for line in lines}),
+    return {"lines": len(lines), "skus": skus,
             "error_count": len(errors), "errors": errors[:30],
-            "kept_count": len(kept), "kept_families": kept[:100],
+            **merge_counts(changes), "kept_families": changes["kept"][:PREVIEW_ROWS],
+            "new": [{field: line[field] for field in ("code", "description", "family", "quantity")}
+                    for line in changes["new"][:PREVIEW_ROWS]],
+            "stock": sorted(changes["stock"], key=lambda item: -abs(item["after"] - item["before"]))[:PREVIEW_ROWS],
+            "prices": sorted(changes["prices"], key=lambda item: not item["jump"])[:PREVIEW_ROWS],
+            "price_jumps": sum(item["jump"] for item in changes["prices"]),
+            "unit_count": len(changes["units"]), "units": changes["units"][:PREVIEW_ROWS],
+            "missing_count": len(missing), "missing_with_stock": sum(abs(item["before"]) > 1e-9 for item in missing),
+            "missing": missing[:PREVIEW_ROWS],
             "current_base": current_version, "next_version": _version_count(db, warehouse_id, subwarehouse_id) + 1}
 
 
@@ -439,35 +531,22 @@ def import_stock(request: Request, file: UploadFile = File(...), warehouse_id: i
         if expected_version != versions + 1:
             raise HTTPException(409, "Cambió el historial de la ubicación. Valida el archivo otra vez.")
 
-    kept = keep_corrected_families(db, lines)
+    products = load_products(db)
+    changes = merge_with_master(products, lines, available_stock_lines(db, current.id) if current else ())
     name = (import_name.strip() or file.filename or "Carga de stock")[:150]
     base = Base(warehouse_id=warehouse_id, subwarehouse_id=subwarehouse_id, import_name=name, is_current=False)
     db.add(base)
     try:
         db.flush()
-        products = {}
-        for data in lines:
-            db.add(Line(stock_import_id=base.id, **data))
-            code = data["code"]
-            if code not in products:
-                product = db.scalar(select(Product).where(Product.code == code))
-                if product is None:
-                    product = Product(code=code, description=data["description"], family=data["family"])
-                    db.add(product)
-                products[code] = product
-            product = products[code]
-            product.family = data["family"] or product.family
-            product.description = data["description"] or product.description
-            product.unit = data["unit"] or product.unit
-            product.unit_cost = data["unit_cost"]
-            product.currency = data["currency"]
+        db.add_all([Line(stock_import_id=base.id, **data) for data in lines])
+        save_products(db, products, lines)
         _set_current(db, warehouse_id, subwarehouse_id, base.id)
         base_id = base.id
         db.commit()
     except IntegrityError as exc:
         db.rollback()
         raise HTTPException(409, "La carga coincide con otro cambio de productos. Revisa los códigos y vuelve a validar el archivo.") from exc
-    return {"import_id": base_id, "added": len(lines), "errors": [], "kept_count": len(kept),
+    return {"import_id": base_id, "added": len(lines), "errors": [], **merge_counts(changes),
             "warehouse": f"{warehouse.name} / {sub.name}" if sub else warehouse.name}
 
 
@@ -525,11 +604,11 @@ def activate_stock_base(base_id: int, request: Request, db: Session = Depends(ge
     _ensure_no_plan_counting(db, request, base.warehouse_id, base.subwarehouse_id)
     if not db.scalar(select(Line.id).where(Line.stock_import_id == base_id, Line.deleted_at.is_(None)).limit(1).with_for_update()):
         raise HTTPException(409, "La base debe tener al menos una línea para activarse.")
-    # Una base antigua puede traer la línea anterior a la corrección hecha en un inventario.
-    overrides = family_overrides(db)
+    # Una base antigua puede traer la línea que el SKU tenía entonces: vuelve con la del sistema.
+    products = load_products(db)
     for line in available_stock_lines(db, base_id):
-        family = overrides.get(_code_key(line.code))
-        if family is not None and line.family != family:
+        family = system_family(products.get(_code_key(line.code)))
+        if family and line.family != family:
             line.family = family
     _set_current(db, base.warehouse_id, base.subwarehouse_id, base_id)
     db.commit()

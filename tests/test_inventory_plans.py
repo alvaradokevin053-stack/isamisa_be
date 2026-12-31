@@ -494,71 +494,219 @@ def line_totals(client, plan):
     return {line["family"]: (line["status"], line["sku_count"], line["values"]) for line in get_plan(client, plan)["lines"]}
 
 
-def test_misclassified_sku_leaves_the_line_toma_and_only_changes_the_master_data():
-    admin = login()
-    warehouse_id = load_stock(STOCK + [("A-3", "Aceros", 5, 10, "PEN")])
-    with SessionLocal() as db:
-        db.add(models.Product(code="D-1", family="Drones", description="Dron"))  # línea solo en el maestro
-        db.commit()
-    base_id, _ = base_families()
+def toma(client, audit):
+    return {line["snapshot_code"]: line for line in client.get(f"/api/audits/{audit['id']}/lines").json()}
+
+
+def actions(client, audit):
+    return [event["action"] for event in client.get(f"/api/audits/{audit['id']}/history").json()]
+
+
+def count(client, line, quantity):
+    response = client.put(f"/api/audit-lines/{line['id']}", json={"physical_qty": quantity, "condition": "NORMAL"})
+    assert response.status_code == 200, response.text
+
+
+def parallel_plan(rows=STOCK, **fields):
+    """Aceros (administrador) y Bombas (PLANUSER) en conteo a la vez; Cables pendiente."""
+    admin, warehouse_id = login(), load_stock(rows)
     second = login("PLANUSER")
-    plan = create_plan(admin, warehouse_id, max_parallel=2)
+    plan = create_plan(admin, warehouse_id, **{"max_parallel": 2, **fields})
     steel = start(admin, plan)["audit"]
     pumps = admin.post(f"/api/inventory-plans/{plan['id']}/start", json={"assignee_id": user_id("PLANUSER")})
     assert pumps.status_code == 200, pumps.text
-    pumps = pumps.json()["audit"]
-    steel_lines = {line["snapshot_code"]: line for line in admin.get(f"/api/audits/{steel['id']}/lines").json()}
-    assert line_totals(admin, plan) == {"Aceros": ("EN_CONTEO", 3, {"PEN": 870.0}), "Bombas": ("EN_CONTEO", 1, {"USD": 60.0}),
-                                        "Cables": ("PENDIENTE", 2, {"PEN": 45.0})}
+    return admin, second, plan, steel, pumps.json()["audit"]
 
-    # Aparecen todas las líneas de la base de datos; en todas el SKU solo sale de la toma.
-    options = {item["family"]: item["effect"] for item in admin.get(f"/api/audit-lines/{steel_lines['A-2']['id']}/families").json()["options"]}
-    assert options == {"Bombas": "SALIR", "Cables": "SALIR", "Drones": "SALIR"}
 
-    # A una línea en conteo: sale de esta toma (con su conteo descartado) y no entra a la toma de esa línea.
-    assert admin.put(f"/api/audit-lines/{steel_lines['A-2']['id']}",
-                     json={"physical_qty": 3, "reason": "", "condition": "NORMAL", "notes": ""}).status_code == 200
-    moved = admin.post(f"/api/audit-lines/{steel_lines['A-2']['id']}/family", json={"family": "Bombas", "reason": "Es una bomba, no un acero"})
-    assert moved.status_code == 200, moved.text
-    assert moved.json()["effect"] == "SALIR" and moved.json()["line"] is None and moved.json()["audit_annulled"] is False
-    assert [line["snapshot_code"] for line in second.get(f"/api/audits/{pumps['id']}/lines").json()] == ["B-1"]
-    assert not any(event["action"] == "RECIBIR_SKU" for event in second.get(f"/api/audits/{pumps['id']}/history").json())
+def change(client, line, family, **fields):
+    return client.post(f"/api/audit-lines/{line['id']}/family", json={"family": family, "reason": "Mal clasificado en el ERP", **fields})
 
-    # A una línea que no está en el plan: el plan no crea una línea nueva.
-    added = admin.post(f"/api/audit-lines/{steel_lines['A-3']['id']}/family", json={"family": "Drones", "reason": "Repuesto de dron"})
-    assert added.status_code == 200, added.text
-    assert added.json()["effect"] == "SALIR" and added.json()["line"] is None
-    assert [line["snapshot_code"] for line in admin.get(f"/api/audits/{steel['id']}/lines").json()] == ["A-1"]
 
-    # Solo la línea que se cuenta descuenta los SKU y su valorizado; las demás líneas del plan no cambian.
-    assert line_totals(admin, plan) == {"Aceros": ("EN_CONTEO", 1, {"PEN": 500.0}), "Bombas": ("EN_CONTEO", 1, {"USD": 60.0}),
-                                        "Cables": ("PENDIENTE", 2, {"PEN": 45.0})}
-
-    # El último SKU de una toma: la toma se anula y su línea queda cerrada sin stock (no hay nada que contar).
-    pump_line = second.get(f"/api/audits/{pumps['id']}/lines").json()[0]
-    last = second.post(f"/api/audit-lines/{pump_line['id']}/family", json={"family": "Cables", "reason": "Cable mal cargado como bomba"})
-    assert last.status_code == 200, last.text
-    assert last.json()["effect"] == "SALIR" and last.json()["audit_annulled"] is True
-    assert next(item for item in second.get("/api/audits").json() if item["id"] == pumps["id"])["status"] == "ANULADO"
-    assert line_totals(admin, plan) == {"Aceros": ("EN_CONTEO", 1, {"PEN": 500.0}), "Bombas": ("SIN_STOCK", 0, {}),
-                                        "Cables": ("PENDIENTE", 2, {"PEN": 45.0})}
-
-    # La línea cambió solo en la misma base vigente (no hay una base nueva) y en el maestro.
-    assert base_families() == (base_id, {"A-1": "Aceros", "A-2": "Bombas", "A-3": "Drones", "B-1": "Cables",
-                                         "C-1": "Cables", "C-2": "Cables", "Z-0": "Cables"})
+def product_id(code):
     with SessionLocal() as db:
-        assert db.query(models.StockImport).count() == 1
-        assert db.query(models.Product).filter_by(code="B-1").one().family == "Cables"
+        return db.query(models.Product).filter_by(code=code).one().id
 
-    # Una línea pendiente arma su toma desde la base al iniciar su turno, así que ya trae el SKU corregido.
+
+def test_sku_sent_to_a_line_in_count_enters_its_toma_and_the_central_base():
+    admin, second, plan, steel, pumps = parallel_plan(STOCK + [("A-3", "Aceros", 5, 10, "PEN")])
+    base_id, _ = base_families()
+    lines = toma(admin, steel)
+    options = {item["family"]: item for item in admin.get(f"/api/audit-lines/{lines['A-2']['id']}/families").json()["options"]}
+    assert (options["Bombas"]["kind"], options["Bombas"]["effect"], options["Bombas"]["audit_number"]) == ("CONTEO", "TRANSFERIR", pumps["number"])
+    assert (options["Cables"]["kind"], options["Cables"]["effect"]) == ("PENDIENTE", "TRANSFERIR")
+    feed = second.get(f"/api/audits/{pumps['id']}/changes").json()
+    assert feed["events"] == []
+
+    # Sin contar, llega por contar; ya contado, llega con su cantidad y su diferencia.
+    moved = change(admin, lines["A-2"], "Bombas")
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["effect"] == "TRANSFERIR" and pumps["number"] in moved.json()["message"]
+    received = toma(second, pumps)["A-2"]
+    assert (received["system_qty"], received["physical_qty"], received["snapshot_family"]) == (4, None, "Bombas")
+    assert change(admin, lines["A-3"], "Bombas", physical_qty=4).status_code == 200  # escrito sin guardar
+    received = toma(second, pumps)["A-3"]
+    assert (received["physical_qty"], received["difference"], received["reason"]) == (4, -1, "FALTANTE")
+    note = dict(notes="Caja abierta", count_reason="OTROS: caja abierta", condition="FALLADO", location_code="R-9", lot="L1")
+    back = change(second, received, "Aceros", physical_qty=4, **note)
+    assert back.status_code == 200, back.text
+    kept = toma(admin, steel)["A-3"]
+    assert (kept["physical_qty"], kept["notes"], kept["reason"], kept["condition"], kept["location_code"], kept["lot"]) == (
+        4, "Caja abierta", "OTROS: caja abierta", "FALLADO", "R-9", "L1")
+    assert change(admin, kept, "Bombas").status_code == 200
+    received = toma(second, pumps)["A-3"]
+    assert (received["physical_qty"], received["notes"], received["condition"]) == (4, "Caja abierta", "FALLADO")
+
+    assert set(toma(admin, steel)) == {"A-1"}
+    assert line_totals(admin, plan) == {"Aceros": ("EN_CONTEO", 1, {"PEN": 500.0}),
+                                        "Bombas": ("EN_CONTEO", 3, {"PEN": 370.0, "USD": 60.0}), "Cables": ("PENDIENTE", 2, {"PEN": 45.0})}
+    assert base_families() == (base_id, {"A-1": "Aceros", "A-2": "Bombas", "A-3": "Bombas", "B-1": "Bombas",
+                                         "C-1": "Cables", "C-2": "Cables", "Z-0": "Cables"})
+    changes = second.get(f"/api/audits/{pumps['id']}/changes", params={"after": feed["last"]}).json()
+    assert [(event["action"], event["code"], event["counted_qty"]) for event in changes["events"]][:1] == [("RECIBIR_SKU", "A-2", None)]
+    assert changes["events"][-1]["code"] == "A-3" and changes["events"][-1]["counted_qty"] == 4
+    # La toma receptora se cierra con el SKU incluido y el registro antiguo ya no se edita desde la de origen.
+    assert change(admin, lines["A-2"], "Cables").status_code == 200  # el administrador sí edita la otra toma
+    close_tramo(second, pumps["id"])
+    assert change(admin, received, "Cables").status_code == 409
+
+
+def test_sku_sent_to_a_pending_line_is_counted_in_its_turn_and_the_last_one_closes_the_toma():
+    admin, second, plan, steel, pumps = parallel_plan()
+    sent = change(second, toma(second, pumps)["B-1"], "Cables")
+    assert sent.status_code == 200, sent.text
+    assert sent.json()["audit_annulled"] is True
+    assert line_totals(admin, plan) == {"Aceros": ("EN_CONTEO", 2, {"PEN": 820.0}), "Bombas": ("SIN_STOCK", 0, {}),
+                                        "Cables": ("PENDIENTE", 3, {"PEN": 45.0, "USD": 60.0})}
+    # Una línea que se quedó sin stock vuelve a pendiente al recibir un SKU.
+    assert change(admin, toma(admin, steel)["A-2"], "Bombas").status_code == 200
+    assert line_totals(admin, plan)["Bombas"] == ("PENDIENTE", 1, {"PEN": 320.0})
     close_tramo(admin, steel["id"])
-    cables = start(admin, plan)["audit"]
-    counted = {line["snapshot_code"]: (line["snapshot_family"], line["system_qty"])
-               for line in admin.get(f"/api/audits/{cables['id']}/lines").json()}
-    assert counted == {"B-1": ("Cables", 2), "C-1": ("Cables", 6), "C-2": ("Cables", 3)}
-    events = [event["action"] for event in get_plan(admin, plan)["events"]]
-    assert events.count("SKU_RECLASIFICADO") == 3 and "LINEA_SIN_STOCK" in events and "LINEA_AGREGADA" not in events
-    assert sorted(line["family"] for line in get_plan(admin, plan)["lines"]) == ["Aceros", "Bombas", "Cables"]
+    seen = {}
+    for _ in range(2):
+        audit = start(admin, plan)["audit"]
+        seen |= {code: line["snapshot_family"] for code, line in toma(admin, audit).items()}
+        close_tramo(admin, audit["id"])
+    assert seen == {"A-2": "Bombas", "B-1": "Cables", "C-1": "Cables", "C-2": "Cables"}
+
+
+def test_count_sent_to_a_pending_line_waits_for_its_turn_or_is_brought_back():
+    admin, second, plan, steel, pumps = parallel_plan()
+    sent = dict(physical_qty=3, notes="Etiqueta rota", condition="FALLADO", location_code="R-7")
+    lines = toma(admin, steel)
+    assert "con conteo 3" in change(admin, lines["A-2"], "Cables", **sent).json()["message"]
+    # Otra línea lo trae antes del turno: ve lo registrado y lo conserva si no lo cambia.
+    url = f"/api/audits/{pumps['id']}"
+    origin = second.get(f"{url}/products/{product_id('A-2')}/origin").json()
+    assert origin["kind"] == "PENDIENTE" and origin["registered"]["by"] == steel["responsible"]
+    assert (origin["registered"]["physical_qty"], origin["registered"]["notes"]) == (3, "Etiqueta rota")
+    brought = second.post(f"{url}/bring", json={"product_id": product_id("A-2"), "reason": "Es una bomba"}).json()["line"]
+    assert (brought["physical_qty"], brought["notes"], brought["condition"], brought["location_code"], brought["reason"]) == (
+        3, "Etiqueta rota", "FALLADO", "R-7", "FALTANTE")
+    # Devuelto a la línea pendiente, su toma se inicia con el conteo puesto y lo demás por contar.
+    assert change(second, brought, "Cables").status_code == 200
+    close_tramo(second, pumps["id"])
+    started = admin.post(f"/api/inventory-plans/{plan['id']}/start", json={"assignee_id": user_id("PLANUSER")}).json()
+    assert any("contrástalo" in text for text in started["warnings"])
+    cables = toma(second, started["audit"])
+    assert (cables["A-2"]["physical_qty"], cables["A-2"]["notes"], cables["A-2"]["condition"]) == (3, "Etiqueta rota", "FALLADO")
+    assert cables["C-1"]["physical_qty"] is None
+    with SessionLocal() as db:
+        assert db.query(models.CarriedCount).count() == 0
+    close_tramo(second, started["audit"]["id"])
+
+
+def test_sku_sent_to_a_line_outside_the_plan_is_still_counted_once():
+    admin, second, plan, steel, pumps = parallel_plan(STOCK + [("B-2", "Bombas", 1, 5, "PEN"), ("D-2", "Drones", 3, 5, "PEN")],
+                                                      scope="SELECCION", families=["Aceros", "Bombas", "Cables"])
+    lines, pump_lines = toma(admin, steel), toma(second, pumps)
+    here = change(second, pump_lines["B-2"], "Drones")
+    assert here.status_code == 200, here.text
+    assert here.json()["effect"] == "RECLASIFICAR" and here.json()["line"]["snapshot_family"] == "Drones"
+    created = change(admin, lines["A-2"], "Repuestos", new_line=True)
+    assert created.json()["line"]["snapshot_family"] == "REPUESTOS" and set(toma(admin, steel)) == {"A-1", "A-2"}
+    assert (base_families()[1]["B-2"], base_families()[1]["A-2"]) == ("Drones", "REPUESTOS")
+    assert set(line_totals(admin, plan)) == {"Aceros", "Bombas", "Cables"}  # el plan no crece solo
+    # Si un supervisor agrega después la línea, no vuelve a contar el SKU que ya se cuenta en Bombas.
+    added = admin.post(f"/api/inventory-plans/{plan['id']}/lines", json={"family": "Drones", "reason": "Se decidió incluir drones"})
+    assert added.status_code in (200, 201), added.text
+    drones = admin.post(f"/api/inventory-plans/{plan['id']}/start", json={
+        "line_id": get_plan(admin, plan)["lines"][-1]["id"], "extend": True})
+    assert drones.status_code == 200, drones.text
+    assert set(toma(admin, drones.json()["audit"])) == {"D-2"}
+
+
+def test_sku_is_brought_from_a_line_in_count_or_pending():
+    admin, second, plan, steel, pumps = parallel_plan()
+    url = f"/api/audits/{pumps['id']}"
+    count(admin, toma(admin, steel)["A-2"], 3)
+    origin = second.get(f"{url}/products/{product_id('A-2')}/origin").json()
+    assert (origin["kind"], origin["family"], origin["line"], origin["registered"]["physical_qty"], origin["system_qty"], origin["can_bring"],
+            origin["audit_number"]) == ("CONTEO", "Aceros", "Bombas", 3, 4, True, steel["number"])
+    payload = {"product_id": product_id("A-2"), "reason": "Es una bomba", "physical_qty": 5}
+    assert second.post(f"{url}/lines", json={"product_id": product_id("A-2")}).status_code == 409
+    assert second.post(f"{url}/bring", json={**payload, "kind": "PENDIENTE"}).status_code == 409  # cambió la situación
+    assert second.post(f"{url}/bring", json={**payload, "reason": "x"}).status_code == 422
+    brought = second.post(f"{url}/bring", json={**payload, "kind": "CONTEO"})
+    assert brought.status_code == 201, brought.text
+    assert (brought.json()["line"]["system_qty"], brought.json()["line"]["physical_qty"], brought.json()["line"]["reason"]) == (4, 5, "SOBRANTE")  # lo contrastado reemplaza
+    assert set(toma(admin, steel)) == {"A-1"} and "SKU_EXTRAIDO" in actions(admin, steel)
+    assert second.post(f"{url}/bring", json=payload).status_code == 409
+
+    # De una línea pendiente: ya no se contará en su turno.
+    pending = second.post(f"{url}/bring", json={"product_id": product_id("C-1"), "reason": "Cable de bomba"})
+    assert pending.status_code == 201, pending.text
+    assert (pending.json()["kind"], pending.json()["line"]["system_qty"]) == ("PENDIENTE", 6)
+    assert line_totals(admin, plan) == {"Aceros": ("EN_CONTEO", 1, {"PEN": 500.0}),
+                                        "Bombas": ("EN_CONTEO", 3, {"PEN": 350.0, "USD": 60.0}), "Cables": ("PENDIENTE", 1, {"PEN": 15.0})}
+    # El último SKU de la otra toma: se anula y su línea queda sin stock.
+    last = second.post(f"{url}/bring", json={"product_id": product_id("A-1"), "reason": "También es bomba"})
+    assert last.json()["source_annulled"] is True and line_totals(admin, plan)["Aceros"][0] == "SIN_STOCK"
+    assert base_families()[1] == {"A-1": "Bombas", "A-2": "Bombas", "B-1": "Bombas", "C-1": "Bombas", "C-2": "Cables", "Z-0": "Cables"}
+    with SessionLocal() as db:
+        assert {item.family for item in db.query(models.Product).filter(models.Product.code.in_(["A-1", "A-2", "C-1"]))} == {"Bombas"}
+    close_tramo(second, pumps["id"])
+    cables = start(second, plan)["audit"]
+    assert set(toma(second, cables)) == {"C-2"}
+
+
+def test_sku_already_counted_in_another_toma_is_brought_without_system_stock():
+    admin, second, plan, steel, pumps = parallel_plan()
+    count_all(admin, steel["id"])  # Aceros terminó su conteo: su stock ya está contado
+    lines = toma(second, pumps)
+    options = {item["family"]: item for item in second.get(f"/api/audit-lines/{lines['B-1']['id']}/families").json()["options"]}
+    assert (options["Aceros"]["kind"], options["Aceros"]["effect"]) == ("CONTADA", "RECLASIFICAR")
+    brought = second.post(f"/api/audits/{pumps['id']}/bring", json={
+        "product_id": product_id("A-2"), "reason": "Es una bomba", "physical_qty": 2})
+    assert brought.status_code == 201, brought.text
+    line = brought.json()["line"]
+    assert (brought.json()["kind"], line["system_qty"], line["difference"], line["reason"]) == ("CONTADA", 0, 2, "SOBRANTE")
+    assert toma(admin, steel)["A-2"]["system_qty"] == 4  # lo ya contado no se toca
+    assert line_totals(admin, plan)["Bombas"] == ("EN_CONTEO", 1, {"USD": 60.0})
+    assert base_families()[1]["A-2"] == "Bombas"
+
+
+def test_products_registered_or_brought_enter_the_central_base():
+    admin, second, plan, steel, pumps = parallel_plan()
+    created = second.post(f"/api/audits/{pumps['id']}/products", json={"code": "N-1", "description": "Hallado", "physical_qty": 7, "unit_cost": 9})
+    assert created.status_code == 201, created.text
+    with SessionLocal() as db:
+        db.add(models.Product(code="M-1", family="Aceros", description="Solo en el maestro"))
+        db.commit()
+        row = db.query(models.StockLine).filter_by(code="N-1").one()
+        # Lo contado es un sobrante: la base conserva stock 0 hasta regularizarlo.
+        assert (row.family, row.quantity, row.unit_cost) == ("Bombas", 0, 9)
+    origin = second.get(f"/api/audits/{pumps['id']}/products/{product_id('M-1')}/origin").json()
+    assert (origin["in_base"], origin["can_bring"], origin["kind"]) == (False, True, "LIBRE")
+    brought = second.post(f"/api/audits/{pumps['id']}/bring", json={"product_id": product_id("M-1"), "reason": "Es una bomba"})
+    assert brought.status_code == 201, brought.text
+    assert base_families()[1]["M-1"] == "Bombas"
+    assert line_totals(admin, plan)["Bombas"][1] == 1  # los hallazgos sin stock no cambian lo programado
+
+
+def test_only_the_gestor_of_the_toma_moves_skus_into_it():
+    admin, second, plan, steel, pumps = parallel_plan()
+    assert second.post(f"/api/audits/{steel['id']}/bring", json={"product_id": product_id("B-1"), "reason": "Es acero"}).status_code == 403
+    assert change(second, toma(admin, steel)["A-1"], "Bombas").status_code == 403
 
 
 def test_progress_counts_every_line_and_a_supervisor_opens_and_delegates_parallel_lines():
@@ -730,7 +878,7 @@ def test_new_line_from_a_plan_toma_is_counted_by_the_next_plan():
     moved = admin.post(f"/api/audit-lines/{lines['A-2']['id']}/family",
                        json={"family": "Perfiles", "reason": "Merece su propia línea", "new_line": True})
     assert moved.status_code == 200, moved.text
-    assert moved.json()["effect"] == "SALIR" and base_families()[1]["A-2"] == "PERFILES"
+    assert moved.json()["effect"] == "RECLASIFICAR" and base_families()[1]["A-2"] == "PERFILES"
     assert "PERFILES" not in line_totals(admin, plan)  # el plan en curso no cambia solo
     assert admin.post(f"/api/inventory-plans/{plan['id']}/cancel", json={"reason": "Se reemplaza por otro plan"}).status_code == 200
     renewed = create_plan(admin, warehouse_id)

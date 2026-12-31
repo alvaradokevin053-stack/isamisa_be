@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 
 from . import models
 from . import rq_models as m
+from . import mrp_core, mrp_rq_link as mrp
 from .database import get_db
 from .rq_common import (
     EPS, INCIDENT_CODES, PACKAGE_TYPES, PAUSE_REASONS, PRIORITIES, PRIORITY_RANK, STATUS_LABELS, UPLOADS,
@@ -218,6 +219,7 @@ def summarize(db: Session, rqs: list[m.Rq]) -> list[dict]:
         m.RqPackage.rq_id.in_(ids), m.RqPackage.status != "INVALIDADO").group_by(m.RqPackage.rq_id)).all())
     incidents = dict(db.execute(select(m.RqIncident.rq_id, func.count()).where(
         m.RqIncident.rq_id.in_(ids)).group_by(m.RqIncident.rq_id)).all())
+    requests = mrp.references(db, ids)
     current = now()
     result = []
     for rq in rqs:
@@ -235,7 +237,7 @@ def summarize(db: Session, rqs: list[m.Rq]) -> list[dict]:
             "origin": place(rq, "origin", whs, subs), "dest": place(rq, "dest", whs, subs),
             "priority": rq.priority, "required_date": rq.required_date, "status": rq.status,
             "status_label": STATUS_LABELS.get(rq.status, rq.status), "attention": rq.attention,
-            "source": rq.source, "queue_rank": rq.queue_rank, "requester_area": rq.requester_area,
+            "source": rq.source, "mrp": requests.get(rq.id), "queue_rank": rq.queue_rank, "requester_area": rq.requester_area,
             "requester_user": rq.requester_user, "observations": rq.observations,
             "lines": stat.lines if stat else 0, "skus": stat.skus if stat else 0,
             "requested_qty": qty_round(stat.requested if stat else 0), "prepared_qty": qty_round(stat.prepared if stat else 0),
@@ -355,7 +357,7 @@ def _register(db: Session, payload: dict, user, source: str, raw_value="") -> di
     doc, errors = validate_document(db, payload)
     if errors:
         raise HTTPException(422, {"message": "El documento tiene datos observados.", "errors": errors})
-    begin_write(db)
+    mrp.lock(db)
     existing, kind = find_existing(db, doc)
     if existing and kind == "DUPLICADO":
         raise HTTPException(409, {"message": f"El documento ya está registrado en {existing.number}.", "rq_id": existing.id,
@@ -365,9 +367,10 @@ def _register(db: Session, payload: dict, user, source: str, raw_value="") -> di
         link_document(db, rq, doc, user, source, raw_value)
         db.commit()
         return {"linked": True, "rq": summarize(db, [rq])[0],
-                "message": f"La GR se vinculó a {rq.number} (registrado por la NT {rq.nt_number}). No se creó un nuevo RQ."}
+                "message": f"La GR se vinculó a {rq.number} ({f"registrado por la NT {rq.nt_number}" if rq.nt_number else "orden del MRP"}). No se creó un nuevo RQ."}
     try:
         rq = create_rq(db, doc, user, source, raw_value=raw_value)
+        mrp.register(db, user, rq)
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -506,7 +509,7 @@ def import_confirm(import_id: int, request: Request, payload: dict = Body(defaul
             continue
         doc = item["_doc"]
         try:
-            begin_write(db)
+            mrp.lock(db)
             existing, kind = find_existing(db, doc)
             if existing and kind == "DUPLICADO":
                 rejected.append({"document": item["label"], "message": f"Ya registrado en {existing.number}."})
@@ -518,6 +521,7 @@ def import_confirm(import_id: int, request: Request, payload: dict = Body(defaul
                 linked.append(rq.number)
             else:
                 rq = create_rq(db, doc, user, "EXCEL", import_id=record.id)
+                mrp.register(db, user, rq)
                 created.append(rq.number)
             db.commit()
         except IntegrityError:
@@ -850,11 +854,13 @@ def change_priority(rq_id: int, payload: PriorityIn, request: Request, db: Sessi
     require_supervisor(user, "modificar la prioridad")
     if payload.priority not in PRIORITIES:
         raise HTTPException(422, "Prioridad no válida.")
+    mrp.lock(db)
     rq = lock_rq(db, rq_id)
     ensure_open(rq)
     if rq.priority != payload.priority:
         log(db, rq.id, "PRIORIDAD", user, details=f"{rq.priority} → {payload.priority}. Motivo: {payload.reason}")
         rq.priority = payload.priority
+        mrp.priority_changed(db, user, rq, payload.reason)
     db.commit()
     return summarize(db, [rq])[0]
 
@@ -877,6 +883,7 @@ def annul_rq(rq_id: int, payload: ReasonIn, request: Request, db: Session = Depe
     user = current_user(request)
     if not can(user, get_settings(db), "annul"):
         raise HTTPException(403, "No tienes autorización para anular RQ.")
+    mrp.lock(db)
     rq = lock_rq(db, rq_id)
     ensure_open(rq)
     if db.scalar(select(func.count()).select_from(m.RqPackage).where(
@@ -897,6 +904,7 @@ def annul_rq(rq_id: int, payload: ReasonIn, request: Request, db: Session = Depe
         pending.status, pending.annul_reason, pending.annulled_by, pending.closed_at = "ANULADO", "Anulación del RQ.", actor(user), stamp
     log(db, rq.id, "ANULACION", user, from_status=rq.status, to_status="ANULADO", details=payload.reason)
     rq.status, rq.annulled_at, rq.annulled_by, rq.annul_reason = "ANULADO", stamp, actor(user), payload.reason
+    mrp.annulled(db, user, rq, payload.reason)
     db.commit()
     return summarize(db, [rq])[0]
 
@@ -944,6 +952,7 @@ def _owner_or_supervisor(user, operation, label: str):
 def process_rq(rq_id: int, request: Request, db: Session = Depends(get_db)):
     """PROCESAR: EMITIDO → EN PICKING en una transacción. Asigna al usuario autenticado y bloquea la concurrencia."""
     user = current_user(request)
+    mrp.lock(db)
     rq = lock_rq(db, rq_id)
     if rq.status != "EMITIDO":
         active = db.scalar(select(m.RqPicking).where(m.RqPicking.rq_id == rq.id).order_by(m.RqPicking.id.desc()))
@@ -958,10 +967,13 @@ def process_rq(rq_id: int, request: Request, db: Session = Depends(get_db)):
                           user_name=actor(user), started_at=stamp, queue_seconds=seconds_between(rq.created_at, stamp))
     db.add(picking)
     db.flush()
+    starting = {}
     for line in lines:
         authorized = qty_round(max(0, line.requested_qty - line.prepared_qty - line.annulled_qty))
         if authorized > EPS:
             db.add(m.RqPickingLine(picking_id=picking.id, rq_line_id=line.id, authorized_qty=authorized))
+            starting[line.id] = authorized
+    mrp.started(db, user, rq, starting)
     log(db, rq.id, "PICKING_INICIO", user, entity="PICKING", entity_id=picking.id, at=stamp,
         details=f"Inicio de picking por {actor(user)}.")
     refresh_rq(db, rq, user)
@@ -974,7 +986,10 @@ def process_rq(rq_id: int, request: Request, db: Session = Depends(get_db)):
 
 
 def stock_snapshot(db: Session, warehouse_id, subwarehouse_id, codes: set[str], exclude_picking: int | None = None) -> dict:
-    """Existencias por código en el origen (última base de stock) y cantidades reservadas en operaciones no despachadas."""
+    """Existencias por código en el origen, con el mismo cálculo del MRP: base del ERP más lo movido desde entonces, menos lo
+    reservado y bloqueado, menos lo preparado y no despachado por RQ sin reserva en el MRP.
+
+    `free` es lo que queda para todos; quien tiene una reserva propia (`mrp.holds`) la suma a ese valor."""
     result = {code: {"system": None, "reserved": 0.0, "locations": []} for code in codes}
     base = current_stock_base(db, warehouse_id, subwarehouse_id) if warehouse_id else None
     if base is not None:
@@ -985,6 +1000,15 @@ def stock_snapshot(db: Session, warehouse_id, subwarehouse_id, codes: set[str], 
                 result[line.code]["system"] += float(line.quantity or 0)
                 result[line.code]["locations"].append({"location_code": line.location_code or "", "lot": line.lot or "",
                                                        "qty": float(line.quantity or 0)})
+    warehouse = db.get(models.Warehouse, warehouse_id) if warehouse_id else None
+    if warehouse is not None and warehouse.active:
+        day, sub = mrp_core.today(), ... if subwarehouse_id is None else subwarehouse_id
+        items = mrp_core.stock(db, codes, [warehouse_id])
+        for code, data in result.items():
+            item = items.get((warehouse_id, mrp_core.key(code)))
+            if item is not None:
+                data["system"] = item.total("registered", sub)
+                data["reserved"] = qty_round(data["system"] - item.available(day, sub))
     reserved = db.execute(select(m.RqLine.code, func.sum(func.coalesce(m.RqPickingLine.prepared_qty, 0)))
                           .join(m.RqPicking, m.RqPicking.id == m.RqPickingLine.picking_id)
                           .join(m.RqLine, m.RqLine.id == m.RqPickingLine.rq_line_id)
@@ -992,13 +1016,15 @@ def stock_snapshot(db: Session, warehouse_id, subwarehouse_id, codes: set[str], 
                           .where(m.Rq.origin_warehouse_id == warehouse_id,
                                  m.Rq.origin_subwarehouse_id.is_(None) if subwarehouse_id is None else m.Rq.origin_subwarehouse_id == subwarehouse_id,
                                  m.Rq.status.in_(UNDISPATCHED_RQ), m.RqPicking.status.in_(("EN_PICKING", "PICKING_PAUSADO", "FINALIZADO")),
+                                 m.Rq.id.not_in(select(mrp.m.MrpRqLink.rq_id)),
                                  m.RqPicking.id != (exclude_picking or 0), m.RqLine.code.in_(codes or {""}))
                           .group_by(m.RqLine.code)).all()
     for code, qty in reserved:
-        result[code]["reserved"] = float(qty or 0)
+        result[code]["reserved"] += float(qty or 0)
     for code, data in result.items():
         data["locations"].sort(key=lambda loc: _location_key(loc["location_code"]))
-        data["available"] = None if data["system"] is None else max(0.0, data["system"] - data["reserved"])
+        data["free"] = None if data["system"] is None else qty_round(data["system"] - data["reserved"])
+        data["available"] = None if data["free"] is None else max(0.0, data["free"])
     return {"base_at": iso(base.imported_at) if base else None, "base_name": base.import_name if base else "", "items": result}
 
 
@@ -1016,6 +1042,12 @@ def picking_out(db: Session, picking: m.RqPicking) -> dict:
     lines = {line["id"]: line for line in detail["detail"]}
     stock = stock_snapshot(db, rq.origin_warehouse_id, rq.origin_subwarehouse_id,
                            {lines[row.rq_line_id]["code"] for row in rows}, exclude_picking=picking.id)
+    own = mrp.holds(db, [rq.id])
+    for code, info in stock["items"].items():
+        mine, taken = own.get((rq.id, mrp_core.key(code)), (0, 0))
+        if mine and info["free"] is not None:  # lo apartado para este RQ está disponible para él, aunque ya se haya descontado
+            info.update(system=qty_round(info["system"] + taken), reserved=max(0.0, qty_round(info["reserved"] - (mine - taken))),
+                        available=max(0.0, qty_round(info["free"] + mine)))
     picked = defaultdict(list)
     for loc in db.scalars(select(m.RqPickingLocation).where(m.RqPickingLocation.picking_line_id.in_([row.id for row in rows] or [0]))):
         picked[loc.picking_line_id].append({"location_code": loc.location_code, "lot": loc.lot, "expiry": loc.expiry, "qty": loc.qty})
@@ -1726,7 +1758,7 @@ def list_pendings(status: str = "abiertos", db: Session = Depends(get_db)):
     lines = {line.id: line for line in db.scalars(select(m.RqLine).where(m.RqLine.id.in_({r.rq_line_id for r in rows} or {0})))}
     rqs = {rq.id: rq for rq in db.scalars(select(m.Rq).where(m.Rq.id.in_({r.rq_id for r in rows} or {0})))}
     summaries = {row["id"]: row for row in summarize(db, list(rqs.values()))}
-    stock_cache = {}
+    stock_cache, own = {}, mrp.holds(db, rqs)
     result = []
     for row in rows:
         rq = rqs[row.rq_id]
@@ -1738,8 +1770,10 @@ def list_pendings(status: str = "abiertos", db: Session = Depends(get_db)):
             stock_cache[key] = stock_snapshot(db, key[0], key[1], codes)
         info = stock_cache[key]["items"].get(line.code if line else "", {})
         out = pending_out(row, line)
-        out.update(rq=summaries[rq.id], stock_available=info.get("available"),
-                   stock_ready=info.get("available") is not None and out["balance"] > 0 and info.get("available", 0) >= out["balance"])
+        free = info.get("free")
+        available = None if free is None else max(0.0, qty_round(free + own.get((rq.id, mrp_core.key(line.code)), (0, 0))[0]))
+        out.update(rq=summaries[rq.id], stock_available=available,
+                   stock_ready=available is not None and out["balance"] > 0 and available >= out["balance"])
         result.append(out)
     return result
 
@@ -1766,6 +1800,7 @@ def annul_pending(pending_id: int, payload: ReasonIn, request: Request, db: Sess
     user = current_user(request)
     if not can(user, get_settings(db), "annul_pending"):
         raise HTTPException(403, "La anulación de saldos requiere aprobación de un supervisor.")
+    mrp.lock(db)
     pending = db.get(m.RqPending, pending_id)
     if pending is None:
         raise HTTPException(404, "El pendiente no existe.")
@@ -1783,6 +1818,7 @@ def annul_pending(pending_id: int, payload: ReasonIn, request: Request, db: Sess
         line.dispatched_qty = qty_round(max(line.delivered_qty, line.dispatched_qty - balance))
     log(db, rq.id, "SALDO_ANULADO", user, entity="PENDIENTE", entity_id=pending.id,
         details=f"{pending.code}: {balance} {line.unit} del ítem {line.item}. Motivo: {payload.reason}")
+    mrp.balance_annulled(db, user, rq, line, balance, payload.reason, left_warehouse=pending.kind == "NO_ENTREGADO")
     refresh_rq(db, rq, user, reason="Anulación de saldo")
     db.commit()
     return {"ok": True}
@@ -1792,6 +1828,7 @@ def annul_pending(pending_id: int, payload: ReasonIn, request: Request, db: Sess
 def regularize(rq_id: int, payload: RegularizeIn, request: Request, db: Session = Depends(get_db)):
     """Nueva orden de picking por el saldo autorizado. Reserva los pendientes para que otra orden no los prepare."""
     user = current_user(request)
+    mrp.lock(db)
     rq = lock_rq(db, rq_id)
     ensure_open(rq)
     if db.scalar(select(func.count()).select_from(m.RqPicking).where(m.RqPicking.rq_id == rq.id,
@@ -1818,6 +1855,7 @@ def regularize(rq_id: int, payload: RegularizeIn, request: Request, db: Session 
         balance = qty_round(pending.qty - pending.attended_qty - pending.annulled_qty)
         db.add(m.RqPickingLine(picking_id=picking.id, rq_line_id=pending.rq_line_id, pending_id=pending.id, authorized_qty=balance))
         pending.status = "EN_PREPARACION"
+    mrp.started(db, user, rq, {p.rq_line_id: qty_round(p.qty - p.attended_qty - p.annulled_qty) for p in pendings})
     log(db, rq.id, "REGULARIZACION_INICIO", user, entity="PICKING", entity_id=picking.id, at=stamp,
         details=f"Picking de regularización {op_code}: {len(pendings)} línea(s).")
     refresh_rq(db, rq, user, reason="Regularización de pendiente")
@@ -2032,6 +2070,7 @@ def scan_package(schedule_id: int, payload: LoadScanIn, request: Request, db: Se
 def depart(schedule_id: int, payload: DepartIn, request: Request, db: Session = Depends(get_db)):
     """Confirma la salida real. Si faltan bultos exige autorización de salida parcial; los no cargados vuelven a programación."""
     user = current_user(request)
+    mrp.lock(db)
     schedule = _lock_schedule(db, schedule_id)
     if schedule.status == "EN_RUTA":
         return schedule_out(db, schedule)
@@ -2067,6 +2106,7 @@ def depart(schedule_id: int, payload: DepartIn, request: Request, db: Session = 
         item.dispatched_json = dumps({str(k): v for k, v in quantities.items()})
         item.dispatched_packages = len(item_packages)
         item.status = "EN_RUTA"
+        mrp.dispatched(db, user, rq, quantities, f"Salida {schedule.number}")
         log(db, rq.id, "SALIDA", user, entity="PROGRAMACION", entity_id=schedule.id, at=stamp,
             details=f"Salida {schedule.number}: {len(item_packages)} bulto(s) validados"
                     f"{f'; salida parcial: {payload.partial_reason}' if missing else ''}.")

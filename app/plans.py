@@ -149,6 +149,29 @@ def stock_universe(db: Session, warehouse_id: int, subwarehouse_id: int | None):
     return base, families
 
 
+def without_counted_elsewhere(db, families, lines):
+    """Quita de cada familia los SKU con stock que se cuentan en la toma de otra línea del plan (cambiaron de línea y se
+    decidió contarlos allí), para que su stock no se cuente dos veces."""
+    by_audit = {line.audit_id: line for line in lines if line.audit_id and line.status in ("EN_CONTEO", "CERRADA")}
+    if not by_audit:
+        return
+    for audit_id, code, family, quantity in db.execute(select(
+            models.AuditLine.audit_id, models.AuditLine.snapshot_code, models.AuditLine.snapshot_family,
+            models.AuditLine.system_qty).where(models.AuditLine.audit_id.in_(list(by_audit)))):
+        key = family_key(family)
+        if key == family_key(by_audit[audit_id].family) or abs(float(quantity or 0)) <= 1e-9:
+            continue
+        entry = families.get(key)
+        item = entry["skus"].pop(code.strip(), None) if entry else None
+        if item is None:
+            continue
+        cost = item["line"].unit_cost
+        if cost is not None and math.isfinite(cost):
+            entry["values"][(item["line"].currency or "PEN").strip().upper() or "PEN"] -= item["quantity"] * cost
+        if not entry["skus"]:
+            del families[key]
+
+
 def location_key(value) -> str:
     return " ".join(str(value or "").split()).casefold()
 
@@ -411,10 +434,10 @@ def check_family_turn(db, audit, family) -> bool:
     if other and other.status == "EN_CONTEO":
         owner = db.get(models.Audit, other.audit_id) if other.audit_id else None
         raise HTTPException(409, f"El SKU pertenece a la línea {other.family}, en conteo por "
-                                 f"{owner.responsible if owner else 'otro gestor'}. Entrégaselo o avísale para que lo cuente.")
+                                 f"{owner.responsible if owner else 'otro gestor'}. Tráelo a esta línea si le corresponde o entrégaselo para que lo cuente.")
     if other:
         raise HTTPException(409, f"El SKU pertenece a la línea {other.family}, que tiene su propio turno en el plan "
-                                 f"(posición {other.position}). Cuéntalo cuando llegue esa línea.")
+                                 f"(posición {other.position}). Tráelo a esta línea si le corresponde o cuéntalo en su turno.")
     return any(line.status == "CERRADA" for line in lines)
 
 
@@ -847,10 +870,11 @@ def start_next_line(plan_id: int, request: Request, payload: Optional[StartIn] =
     base, families = stock_universe(db, plan.warehouse_id, plan.subwarehouse_id)
     if not base:
         raise HTTPException(409, "No hay una base de stock vigente para esta ubicación.")
+    without_counted_elsewhere(db, families, lines)
     actor = actor_name(user)
     known = {family_key(line.family) for line in lines}
     # Solo una base de stock cargada después de crear el plan agrega familias nuevas. Con la misma base, una familia
-    # desconocida solo puede venir de un cambio de línea de un SKU, que corrige la base y el maestro sin abrir líneas.
+    # desconocida solo puede venir del cambio de línea de un SKU, donde ya se decidió si agregarla al plan.
     fresh_base = as_utc(base.imported_at) > as_utc(plan.created_at)
     for key, entry in sorted(families.items(), key=lambda item: -universe_value(item[1])):
         if key not in known and plan.scope != "SELECCION" and fresh_base:
@@ -953,6 +977,10 @@ def start_next_line(plan_id: int, request: Request, payload: Optional[StartIn] =
                                 snapshot_family=stock_line.family, snapshot_unit=stock_line.unit,
                                 snapshot_unit_cost=stock_line.unit_cost, snapshot_currency=stock_line.currency,
                                 location_code=stock_line.location_code or "", lot=stock_line.lot or ""))
+    from . import sku_transfer  # importa este módulo: se carga aquí para no crear un ciclo
+    carried = sku_transfer.apply_carried(db, plan, audit, user.username)
+    if carried:
+        warnings.append(f"{carried} SKU {'llegó' if carried == 1 else 'llegaron'} de otra línea con su conteo ya registrado: contrástalo.")
     if extended:
         plan.max_parallel = extended[1]
         log(db, plan, "LIMITE_PARALELO", f"Líneas en paralelo: {extended[0]} → {extended[1]}, para abrir {chosen.family}.",
@@ -1038,6 +1066,7 @@ def add_line(plan_id: int, payload: AddLineIn, request: Request, db: Session = D
     if existing:
         raise HTTPException(409, f"La línea {existing.family} ya está en el plan (posición {existing.position}).")
     base, families = stock_universe(db, plan.warehouse_id, plan.subwarehouse_id)
+    without_counted_elsewhere(db, families, lines)
     entry = families.get(key)
     if not base or not entry:
         raise HTTPException(409, f"La línea {family_name(payload.family)} no tiene SKU con stock en la base vigente de esta ubicación.")

@@ -41,6 +41,11 @@ class ProductOut(ProductIn):
     model_config = ConfigDict(from_attributes=True)
 
 
+class ProductPage(BaseModel):
+    total: int
+    rows: list[ProductOut]
+
+
 class AuditProductIn(BaseModel):
     code: str = Field(min_length=1, max_length=60)
     description: str = Field(min_length=1, max_length=250)
@@ -177,6 +182,26 @@ class AuditLineFamilyChange(BaseModel):
     reason: str = Field(min_length=1, max_length=300)
     # La línea no existe todavía: se registra con este SKU.
     new_line: bool = False
+    # Conteo escrito en la toma, aunque no se haya guardado: va con el SKU a la otra línea. Lo que no se envía no cambia.
+    physical_qty: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    count_reason: Optional[str] = Field(default=None, max_length=80)
+    condition: Optional[Literal["NORMAL", "FALLADO"]] = None
+    notes: Optional[str] = Field(default=None, max_length=2000)
+    location_code: Optional[str] = Field(default=None, max_length=80)
+    lot: Optional[str] = Field(default=None, max_length=80)
+
+
+class AuditBringIn(BaseModel):
+    """SKU de otra línea que se trae a la línea que se está contando."""
+    product_id: int = Field(gt=0)
+    reason: str = Field(min_length=1, max_length=300)
+    # Conteo definitivo tras contrastarlo; lo que no se envía conserva lo registrado en la otra línea.
+    physical_qty: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    location_code: Optional[str] = Field(default=None, max_length=80)
+    lot: Optional[str] = Field(default=None, max_length=80)
+    notes: Optional[str] = Field(default=None, max_length=2000)
+    # Situación mostrada al confirmar; si cambió, se pide confirmar de nuevo.
+    kind: Optional[Literal["CONTEO", "PENDIENTE", "CONTADA", "LIBRE"]] = None
 
 
 class AuditLabelBatch(BaseModel):

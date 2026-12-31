@@ -13,6 +13,8 @@ from sqlalchemy.orm import Session
 from . import models
 from . import rq_models as m
 from .database import get_db
+from .mrp_core import key as sku_key
+from .mrp_rq_link import holds
 from .rq import ReasonIn, stock_snapshot, summarize
 from .rq_common import (
     EPS, INCIDENT_CODES, STATUS_LABELS, actor, as_utc, current_user, get_settings, iso, loads, now,
@@ -445,10 +447,11 @@ def _compute_alerts(db: Session) -> list[dict]:
                            pending.responsible))
     for (wid, sid), group in by_origin.items():
         codes = {db.get(m.RqLine, p.rq_line_id).code for p, _ in group}
-        stock = stock_snapshot(db, wid, sid, codes)
+        stock, own = stock_snapshot(db, wid, sid, codes), holds(db, {rq.id for _, rq in group})
         for pending, rq in group:
             code = db.get(m.RqLine, pending.rq_line_id).code
-            available = stock["items"].get(code, {}).get("available")
+            free = stock["items"].get(code, {}).get("free")
+            available = None if free is None else max(0.0, free + own.get((rq.id, sku_key(code)), (0, 0))[0])
             balance = pending.qty - pending.attended_qty - pending.annulled_qty
             if available is not None and balance > EPS and available >= balance:
                 alerts.append(("STOCK:%d" % pending.id, "STOCK_DISPONIBLE", "BAJA", rq.id, pending.code,
